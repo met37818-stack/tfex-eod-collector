@@ -620,7 +620,7 @@ class TestStaleRefusalNotifier(unittest.TestCase):
         self.assertNotIn("2026-11-18", msg, "only the newest available date belongs in the alert")
 
     def test_message_survives_empty_date_list(self):
-        self.assertIn("no futures/option rows", self.ec.format_stale_alert("2026-11-20", []))
+        self.assertIn("ยังไม่พบข้อมูล", self.ec.format_stale_alert("2026-11-20", []))
 
     def test_no_credentials_means_no_send(self):
         with mock.patch.dict(os.environ, {}, clear=True):
@@ -668,35 +668,38 @@ class TestSuccessMessageHonesty(unittest.TestCase):
 
     def test_local_fallback_does_not_claim_turso(self):
         msg = self._msg(is_turso=False)
-        self.assertNotIn("เขียนลง Turso", msg)
+        self.assertNotIn("บันทึกลง Turso Cloud แล้ว", msg)
         self.assertIn("SQLite", msg)
         self.assertIn("TURSO_DATABASE_URL", msg)
 
     def test_missing_thor_goes_to_pending_not_n_a(self):
         msg = self._msg(thor_1m=None, thor_3m=None, thor_6m=None)
-        self.assertIn("THOR 1M", msg)
-        self.assertNotIn("THOR 1M</b>: N/A", msg)
+        self.assertIn("ยังไม่พร้อม: 1M, 3M, 6M", msg)
+        self.assertNotIn("N/A", msg)
 
     def test_missing_retention_is_declared(self):
         msg = self._msg(retention_stats=None)
-        self.assertIn("Retention (ไม่ได้รันในรอบนี้)", msg)
+        self.assertIn("ไม่ได้รัน Retention รอบนี้", msg)
 
     def test_storage_is_not_called_healthy_at_every_level(self):
         low = self._msg(size_mb=4.45)
         high = self._msg(size_mb=4800.0)
         self.assertNotIn("Healthy", low)
-        self.assertIn("ยังไม่ใช่ข้อจำกัด", low)
+        self.assertIn("ปกติ", low)
         self.assertIn("ใกล้เพดาน", high)
 
-    def test_three_sections_always_present(self):
+    def test_plain_thai_sections_present(self):
         msg = self._msg()
-        self.assertIn("📏", msg)
-        self.assertIn("🔁", msg)
+        self.assertIn("[EOD]", msg)
+        self.assertIn("สถานะ:", msg)
+        self.assertIn("ข้อมูลที่เก็บได้:", msg)
+        self.assertIn("ดอกเบี้ย THOR", msg)
+        self.assertIn("ฐานข้อมูล:", msg)
 
     def test_message_stays_compact(self):
-        """Regression guard: the previous layout was ~1,100 characters of headings."""
-        self.assertLessEqual(len(self._msg()), 700)
-        self.assertLessEqual(len(self._msg(is_turso=False)), 750)
+        """Regression guard: keep the plain-Thai message compact."""
+        self.assertLessEqual(len(self._msg()), 550)
+        self.assertLessEqual(len(self._msg(is_turso=False)), 650)
 
     def test_no_warning_block_when_nothing_failed(self):
         clean = self._msg(thor_6m=0.996)

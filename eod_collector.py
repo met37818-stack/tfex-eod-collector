@@ -44,7 +44,6 @@ from tfex_common.calendar import (  # noqa: E402
     get_penultimate_business_day,
     is_trading_day,
 )
-from tfex_common.report import Report, bullet  # noqa: E402
 from tfex_common.telegram import send_alert  # noqa: E402
 from tfex_common.turso import execute_pipeline  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
@@ -1100,22 +1099,21 @@ run_fifo_retention_guard = run_tiered_retention_guard
 # signal for it. Notify once, best-effort, without ever masking the exit code.
 
 def format_stale_alert(target_date: str, collected_dates: list) -> str:
-    """Telegram body for a refused stale run, HTML-safe. Compact layout (style A)."""
-    rep = Report(
-        title=f"📊 EOD หยุด · TFEX ยังไม่ประกาศ {target_date}",
-        icon="",
-        measured_heading=None,
-        plan_heading=None,
-        show_divider=False,
+    """Telegram body for a refused stale run in plain, readable Thai (HTML-safe)."""
+    latest_line = (
+        f"• <b>ข้อมูลล่าสุดในระบบ:</b> <code>{collected_dates[-1]}</code>"
+        if collected_dates
+        else "• <b>ข้อมูลล่าสุดจาก TFEX:</b> <i>ยังไม่พบข้อมูล Futures/Options</i>"
     )
-    if collected_dates:
-        rep.add_measured(f"📏 ล่าสุดที่มีใน DB: <code>{collected_dates[-1]}</code>")
-    else:
-        rep.add_measured("📏 TFEX returned: no futures/option rows")
-    rep.add_measured("📏 ไม่ได้เขียนอะไรลง DB รอบนี้ — ตัวเลขเดิมยังอยู่ครบ")
-    rep.add_pending(f"ข้อมูล {target_date} (TFEX ยังไม่เผยแพร่)")
-    rep.add_watch("รอบ 06:15 ICT ลองใหม่ · ถ้ายังไม่มี ให้เช็คประกาศ TFEX ก่อนสรุปว่าข้อมูลหาย")
-    return rep.build_telegram()
+    lines = [
+        f"⏸️ <b>[EOD] รอประกาศจาก TFEX · {_short_thai_date(target_date)}</b>",
+        f"สถานะ: <b>🟡 ยังไม่พบข้อมูลวันที่ {target_date}</b>",
+        "",
+        latest_line,
+        "• <b>การบันทึก:</b> ไม่ได้เขียนข้อมูลทับ — ตัวเลขเดิมยังอยู่ครบ",
+        "• <b>รอบถัดไป:</b> ระบบจะลองดึงใหม่อัตโนมัติ (06:15 น.) หากยังไม่มาให้เช็กหน้าเว็บ TFEX",
+    ]
+    return "\n".join(lines)
 
 
 def notify_stale_refusal(target_date: str, collected_dates: list) -> bool:
@@ -1157,51 +1155,62 @@ def format_eod_success_message(
     no_data_count: int = 0,
 ) -> str:
     """
-    Success notification for one EOD run — compact layout (style A).
+    Success notification for one EOD run in plain, readable Thai.
 
-    One line per fact instead of one section per fact: the full-detail version of
-    this message ran to ~1,100 characters of headings and labels for what is
-    really five numbers and one warning. The measured/inferred split survives as
-    a leading emoji, and the detail it used to carry lives in the Actions log.
-
-    Two rules the older message broke and this one keeps:
+    Keeps honesty guards:
       * never claim Turso when the run fell back to local SQLite (`is_turso`);
-      * never print a value that was not collected — it goes to "ยังไม่พร้อม".
+      * never print a missing THOR rate as N/A — mark it "ยังไม่พร้อม";
+      * flag option fetch errors/no-data and high DB quota usage clearly.
     """
     pct = (size_mb / MAX_FREE_QUOTA_MB) * 100
-    dest = "Turso Cloud" if is_turso else "local SQLite"
+    clock_txt = _clock_bkk(now_bkk_str).replace(" ICT", " น.")
     thor_disp_date = thor_date or latest_date
 
-    rep = Report(
-        title=f"📊 EOD {_short_thai_date(latest_date)} · เขียนลง {dest} แล้ว",
-        subtitle=_clock_bkk(now_bkk_str),
-        icon="",
-        measured_heading=None,
-        plan_heading=None,
-        show_divider=False,
-    )
+    lines = [
+        f"📦 <b>[EOD] สรุปข้อมูลสิ้นวัน · {_short_thai_date(latest_date)} ({clock_txt})</b>"
+    ]
 
     fail_bits = []
     if fetch_error_count > 0:
-        fail_bits.append(f"error {fetch_error_count}")
+        fail_bits.append(f"Options error {fetch_error_count}")
     if no_data_count > 0:
-        fail_bits.append(f"ไม่มีข้อมูล {no_data_count}")
+        fail_bits.append(f"Options ไม่มีข้อมูล {no_data_count}")
+
+    if is_turso:
+        if fail_bits:
+            status_line = f"🟡 บันทึกลง Turso Cloud แล้ว (มีจุดสังเกต: {' · '.join(fail_bits)})"
+        else:
+            status_line = "🟢 เก็บข้อมูลครบและบันทึกลง Turso Cloud แล้ว"
+    else:
+        extra = f" · {' · '.join(fail_bits)}" if fail_bits else ""
+        status_line = f"🟡 บันทึกลง SQLite ในเครื่อง (ไม่ได้ขึ้น Turso Cloud{extra})"
+
+    lines.append(f"สถานะ: <b>{status_line}</b>")
+    lines.append("")
+
     opt_flag = " ⚠️" if fail_bits else ""
-    rep.add_measured(
-        f"📏 Futures <b>{fut_cnt}</b> · Options <b>{opt_cnt}</b>{opt_flag} · "
-        f"Investor {inv_cnt} · Market {mkt_cnt}"
+    lines.append(
+        f"• <b>ข้อมูลที่เก็บได้:</b> Futures <b>{fut_cnt}</b> · Options <b>{opt_cnt}</b>{opt_flag} · "
+        f"นักลงทุน {inv_cnt} · ตลาด {mkt_cnt} แถว"
     )
 
     thor_parts = []
+    missing_thor = []
     for label, value in (("ON", thor_rate), ("1M", thor_1m), ("3M", thor_3m), ("6M", thor_6m)):
         if value is not None:
             thor_parts.append(f"{label} <code>{value:.4f}%</code>")
         else:
-            rep.add_pending(f"THOR {label}")
-    if thor_parts:
-        rep.add_measured(f"📏 THOR {_short_thai_date(thor_disp_date)}: " + " · ".join(thor_parts))
+            missing_thor.append(label)
 
-    storage_line = f"📏 DB <code>{size_mb:.1f} / {MAX_FREE_QUOTA_MB:.0f} MB ({pct:.2f}%)</code>"
+    if thor_parts:
+        thor_line = f"• <b>ดอกเบี้ย THOR ({_short_thai_date(thor_disp_date)}):</b> " + " · ".join(thor_parts)
+        if missing_thor:
+            thor_line += f" <i>(ยังไม่พร้อม: {', '.join(missing_thor)})</i>"
+    else:
+        thor_line = f"• <b>ดอกเบี้ย THOR ({_short_thai_date(thor_disp_date)}):</b> <i>ยังไม่พร้อม</i>"
+    lines.append(thor_line)
+
+    quota_note = f"⚠️ ใกล้เพดาน ({pct:.1f}%)" if pct >= 80.0 else f"ใช้ไป {pct:.2f}% (ปกติ)"
     if retention_stats:
         removed = sum(
             value for value in (
@@ -1210,33 +1219,21 @@ def format_eod_success_message(
                 retention_stats.get("spot_snapshots"),
             ) if isinstance(value, int)
         )
-        if removed:
-            storage_line += f" · ลบ snapshot แล้ว {removed:,} แถว"
+        ret_note = f" · ลบ snapshot เก่า {removed:,} แถว" if removed else ""
     else:
-        storage_line += " · Retention (ไม่ได้รันในรอบนี้)"
-    rep.add_measured(storage_line)
+        ret_note = " · ไม่ได้รัน Retention รอบนี้"
 
-    if fail_bits:
-        rep.add_pending(f"Options {' / '.join(fail_bits)}")
+    lines.append(
+        f"• <b>ฐานข้อมูล:</b> <code>{size_mb:.1f} / {MAX_FREE_QUOTA_MB:.0f} MB</code> — {quota_note}{ret_note}"
+    )
 
     if not is_turso:
-        rep.add_measured(
-            "📏 รอบนี้ไม่มี credential ของ Turso → เขียนลง SQLite ในเครื่อง · "
-            "ข้อมูลไม่ขึ้น cloud จนกว่าจะตั้ง TURSO_DATABASE_URL / TURSO_AUTH_TOKEN"
+        lines.append(
+            "• <b>หมายเหตุ:</b> ยังไม่ได้ตั้งค่า <code>TURSO_DATABASE_URL</code> / "
+            "<code>TURSO_AUTH_TOKEN</code> ข้อมูลจึงยังไม่ขึ้น cloud"
         )
 
-    if pct >= 80.0:
-        rep.add_inferred(bullet(f"DB ใช้ {pct:.1f}% ของโควตา — ใกล้เพดาน ควรวางแผนย้ายหรือลบ"))
-    else:
-        rep.add_inferred(bullet(f"DB ใช้ {pct:.2f}% ของโควตา — ยังไม่ใช่ข้อจำกัดในระยะนี้"))
-
-    watch_bits = []
-    if fail_bits:
-        watch_bits.append("options error/no-data ซ้ำอีกรอบ → ตรวจ Section 4")
-    watch_bits.append(f"futures series ไม่ครบ {fut_cnt} → ตรวจ Section 3")
-    rep.add_watch(" · ".join(watch_bits))
-
-    return rep.build_telegram()
+    return "\n".join(lines)
 
 
 def send_eod_telegram_alert(
