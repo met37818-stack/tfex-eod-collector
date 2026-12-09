@@ -1209,6 +1209,8 @@ def format_eod_success_message(
     retention_stats=None,
     fetch_error_count: int = 0,
     no_data_count: int = 0,
+    greeks_total: Optional[int] = None,
+    greeks_iv_cnt: Optional[int] = None,
 ) -> str:
     """
     Success notification for one EOD run in plain, readable Thai.
@@ -1216,7 +1218,8 @@ def format_eod_success_message(
     Keeps honesty guards:
       * never claim Turso when the run fell back to local SQLite (`is_turso`);
       * never print a missing THOR rate as N/A — mark it "ยังไม่พร้อม";
-      * flag option fetch errors/no-data and high DB quota usage clearly.
+      * only show green status when all core tables + THOR are populated with no fetch errors;
+      * flag option fetch errors/no-data, unknown retention counts, and high DB quota usage clearly.
     """
     pct = (size_mb / MAX_FREE_QUOTA_MB) * 100
     clock_txt = _clock_bkk(now_bkk_str).replace(" ICT", " น.")
@@ -1226,27 +1229,46 @@ def format_eod_success_message(
         f"📦 <b>[EOD] สรุปข้อมูลสิ้นวัน · {_short_thai_date(latest_date)} ({clock_txt})</b>"
     ]
 
-    fail_bits = []
+    opt_fail_bits = []
     if fetch_error_count > 0:
-        fail_bits.append(f"Options error {fetch_error_count}")
+        opt_fail_bits.append(f"Options error {fetch_error_count}")
     if no_data_count > 0:
-        fail_bits.append(f"Options ไม่มีข้อมูล {no_data_count}")
+        opt_fail_bits.append(f"Options ไม่มีข้อมูล {no_data_count}")
+
+    issue_bits = []
+    if fut_cnt <= 0:
+        issue_bits.append("ไม่มี Futures")
+    if opt_cnt <= 0:
+        issue_bits.append("ไม่มี Options")
+    if inv_cnt <= 0:
+        issue_bits.append("ไม่มีนักลงทุน")
+    if mkt_cnt <= 0:
+        issue_bits.append("ไม่มีข้อมูลตลาด")
+    if thor_rate is None:
+        issue_bits.append("ไม่มีข้อมูล THOR")
+    issue_bits.extend(opt_fail_bits)
 
     if is_turso:
-        if fail_bits:
-            status_line = f"🟡 บันทึกลง Turso Cloud แล้ว (มีจุดสังเกต: {' · '.join(fail_bits)})"
+        if issue_bits:
+            status_line = f"🟡 บันทึกลง Turso Cloud แล้ว (ข้อมูลไม่ครบ: {' · '.join(issue_bits)})"
         else:
             status_line = "🟢 เก็บข้อมูลครบและบันทึกลง Turso Cloud แล้ว"
     else:
-        extra = f" · {' · '.join(fail_bits)}" if fail_bits else ""
+        extra = f" · {' · '.join(issue_bits)}" if issue_bits else ""
         status_line = f"🟡 บันทึกลง SQLite ในเครื่อง (ไม่ได้ขึ้น Turso Cloud{extra})"
 
     lines.append(f"สถานะ: <b>{status_line}</b>")
     lines.append("")
 
-    opt_flag = " ⚠️" if fail_bits else ""
+    opt_flag = " ⚠️" if opt_fail_bits else ""
+    greeks_part = ""
+    if greeks_total is not None:
+        iv_cnt = greeks_iv_cnt if greeks_iv_cnt is not None else 0
+        greeks_flag = " ⚠️" if (opt_cnt > 0 and (greeks_total == 0 or iv_cnt == 0)) else ""
+        greeks_part = f" · Greeks <b>{greeks_total}</b> (IV <b>{iv_cnt}</b>){greeks_flag}"
+
     lines.append(
-        f"• <b>ข้อมูลที่เก็บได้:</b> Futures <b>{fut_cnt}</b> · Options <b>{opt_cnt}</b>{opt_flag} · "
+        f"• <b>ข้อมูลที่เก็บได้:</b> Futures <b>{fut_cnt}</b> · Options <b>{opt_cnt}</b>{opt_flag}{greeks_part} · "
         f"นักลงทุน {inv_cnt} · ตลาด {mkt_cnt} แถว"
     )
 
@@ -1268,14 +1290,22 @@ def format_eod_success_message(
 
     quota_note = f"⚠️ ใกล้เพดาน ({pct:.1f}%)" if pct >= 80.0 else f"ใช้ไป {pct:.2f}% (ปกติ)"
     if retention_stats:
+        ret_values = [
+            retention_stats.get("options_snapshots"),
+            retention_stats.get("futures_snapshots"),
+            retention_stats.get("spot_snapshots"),
+        ]
+        has_unknown = any(v is None for v in ret_values)
         removed = sum(
-            value for value in (
-                retention_stats.get("options_snapshots"),
-                retention_stats.get("futures_snapshots"),
-                retention_stats.get("spot_snapshots"),
-            ) if isinstance(value, int)
+            v for v in ret_values if isinstance(v, int) and not isinstance(v, bool)
         )
-        ret_note = f" · ลบ snapshot เก่า {removed:,} แถว" if removed else ""
+        if has_unknown:
+            if removed > 0:
+                ret_note = f" · ลบ snapshot เก่า {removed:,} แถว (⚠️ Retention บางตารางไม่ทราบผล)"
+            else:
+                ret_note = " · ⚠️ Retention ไม่ทราบผล (ไม่พบจำนวนแถวที่ลบ)"
+        else:
+            ret_note = f" · ลบ snapshot เก่า {removed:,} แถว" if removed else ""
     else:
         ret_note = " · ไม่ได้รัน Retention รอบนี้"
 
@@ -1340,6 +1370,8 @@ def send_eod_telegram_alert(
     opt_cnt = 0
     inv_cnt = 0
     mkt_cnt = 0
+    greeks_total = 0
+    greeks_iv_cnt = 0
     thor_rate = None
     thor_1m = None
     thor_3m = None
@@ -1390,6 +1422,7 @@ def send_eod_telegram_alert(
             {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_options_series WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
             {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_investor_types WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
             {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
+            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*), COUNT(iv) FROM eod_options_greeks WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
             {"type": "close"}
         ]
         try:
@@ -1402,10 +1435,14 @@ def send_eod_telegram_alert(
             _, opt_rows = parse_result(res2[2])
             _, inv_rows = parse_result(res2[3])
             _, mkt_rows = parse_result(res2[4])
+            _, grk_rows = parse_result(res2[5])
             fut_cnt = int(fut_rows[0][0])
             opt_cnt = int(opt_rows[0][0])
             inv_cnt = int(inv_rows[0][0])
             mkt_cnt = int(mkt_rows[0][0])
+            if grk_rows:
+                greeks_total = int(grk_rows[0][0]) if grk_rows[0][0] is not None else 0
+                greeks_iv_cnt = int(grk_rows[0][1]) if len(grk_rows[0]) > 1 and grk_rows[0][1] is not None else 0
         except Exception as e:
             print(f"[TELEGRAM] Error querying row counts: {e}")
             return False
@@ -1438,6 +1475,15 @@ def send_eod_telegram_alert(
             inv_cnt = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", (latest_date,))
             mkt_cnt = cur.fetchone()[0]
+            try:
+                cur.execute("SELECT COUNT(*), COUNT(iv) FROM eod_options_greeks WHERE trade_date = ?;", (latest_date,))
+                g_row = cur.fetchone()
+                if g_row:
+                    greeks_total = int(g_row[0]) if g_row[0] is not None else 0
+                    greeks_iv_cnt = int(g_row[1]) if g_row[1] is not None else 0
+            except sqlite3.OperationalError:
+                greeks_total = 0
+                greeks_iv_cnt = 0
 
             cur.execute("SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates ORDER BY trade_date DESC LIMIT 1;")
             t_row = cur.fetchone()
@@ -1481,6 +1527,8 @@ def send_eod_telegram_alert(
         retention_stats=retention_stats,
         fetch_error_count=fetch_error_count,
         no_data_count=no_data_count,
+        greeks_total=greeks_total,
+        greeks_iv_cnt=greeks_iv_cnt,
     )
 
     # 5. Dispatch Message via Telegram Bot API

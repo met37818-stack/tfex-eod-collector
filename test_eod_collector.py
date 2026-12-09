@@ -690,6 +690,7 @@ class TestTelegramTursoHandling(unittest.TestCase):
             self._ok_result(["cnt"], [[78]]),
             self._ok_result(["cnt"], [[3]]),
             self._ok_result(["cnt"], [[3]]),
+            self._ok_result(["total", "iv_cnt"], [[78, 45]]),
         ]
         res3 = [self._ok_result([], [])]
 
@@ -705,7 +706,9 @@ class TestTelegramTursoHandling(unittest.TestCase):
             )
         self.assertTrue(sent)
         send_mock.assert_called_once()
-        self.assertIn("ยังไม่พร้อม: 1M, 3M, 6M", send_mock.call_args[0][2])
+        msg = send_mock.call_args[0][2]
+        self.assertIn("ยังไม่พร้อม: 1M, 3M, 6M", msg)
+        self.assertIn("Greeks <b>78</b> (IV <b>45</b>)", msg)
 
     def test_turso_count_query_failure_aborts_without_sending(self):
         import eod_collector as ec
@@ -729,6 +732,46 @@ class TestTelegramTursoHandling(unittest.TestCase):
             )
         self.assertFalse(sent)
         send_mock.assert_not_called()
+
+    def test_sqlite_queries_greeks_total_and_non_null_iv(self):
+        import eod_collector as ec
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        try:
+            conn = sqlite3.connect(tmp.name)
+            cur = conn.cursor()
+            cur.execute("CREATE TABLE eod_futures_series (trade_date TEXT, series TEXT)")
+            cur.execute("CREATE TABLE eod_options_series (trade_date TEXT, symbol TEXT)")
+            cur.execute("CREATE TABLE eod_investor_types (trade_date TEXT, category TEXT)")
+            cur.execute("CREATE TABLE eod_market_stats (trade_date TEXT, market_id TEXT)")
+            cur.execute("CREATE TABLE eod_options_greeks (trade_date TEXT, symbol TEXT, iv REAL)")
+            cur.execute("CREATE TABLE eod_thor_rates (trade_date TEXT, thor_rate REAL, thor_1m_avg REAL, thor_3m_avg REAL, thor_6m_avg REAL)")
+            cur.execute("CREATE TABLE eod_telegram_log (trade_date TEXT PRIMARY KEY, notified_at_bkk TEXT, message_snippet TEXT)")
+            cur.execute("INSERT INTO eod_futures_series VALUES ('2026-11-20', 'S50Z26')")
+            cur.execute("INSERT INTO eod_options_series VALUES ('2026-11-20', 'S50Z26C900'), ('2026-11-20', 'S50Z26P900'), ('2026-11-20', 'S50Z26C950')")
+            cur.execute("INSERT INTO eod_options_greeks VALUES ('2026-11-20', 'S50Z26C900', 0.18), ('2026-11-20', 'S50Z26P900', 0.21), ('2026-11-20', 'S50Z26C950', NULL)")
+            cur.execute("INSERT INTO eod_investor_types VALUES ('2026-11-20', 'LOCAL')")
+            cur.execute("INSERT INTO eod_market_stats VALUES ('2026-11-20', 'S50')")
+            cur.execute("INSERT INTO eod_thor_rates VALUES ('2026-11-20', 1.25, 1.20, 1.30, 1.40)")
+            conn.commit()
+            conn.close()
+
+            with mock.patch.object(ec, "send_alert", return_value=True) as send_mock, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                sent = ec.send_eod_telegram_alert(
+                    bot_token="123:abc",
+                    chat_id="777",
+                    db_file=tmp.name,
+                    force_notify=True,
+                )
+            self.assertTrue(sent)
+            send_mock.assert_called_once()
+            msg = send_mock.call_args[0][2]
+            self.assertIn("Greeks <b>3</b> (IV <b>2</b>)", msg)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
 
 
 class TestGreeksEngineTursoMigration(unittest.TestCase):
@@ -892,7 +935,8 @@ class TestSuccessMessageHonesty(unittest.TestCase):
                     thor_date="2026-11-20", thor_rate=0.99413, thor_1m=0.99441,
                     thor_3m=0.99565, thor_6m=0.99600, size_mb=4.45,
                     retention_stats={"options_snapshots": 0, "futures_snapshots": 0,
-                                     "spot_snapshots": 0})
+                                     "spot_snapshots": 0},
+                    greeks_total=78, greeks_iv_cnt=45)
         base.update(kw)
         return ec.format_eod_success_message(**base)
 
@@ -915,6 +959,50 @@ class TestSuccessMessageHonesty(unittest.TestCase):
     def test_missing_retention_is_declared(self):
         msg = self._msg(retention_stats=None)
         self.assertIn("ไม่ได้รัน Retention รอบนี้", msg)
+
+    def test_retention_none_surfaces_warning_not_zero(self):
+        msg_all_none = self._msg(retention_stats={
+            "options_snapshots": None, "futures_snapshots": None, "spot_snapshots": None
+        })
+        self.assertIn("⚠️", msg_all_none)
+        self.assertIn("Retention ไม่ทราบผล", msg_all_none)
+
+        msg_partial_none = self._msg(retention_stats={
+            "options_snapshots": None, "futures_snapshots": 5, "spot_snapshots": 0
+        })
+        self.assertIn("⚠️", msg_partial_none)
+        self.assertIn("5 แถว", msg_partial_none)
+        self.assertIn("ไม่ทราบผล", msg_partial_none)
+
+    def test_greeks_coverage_displayed_and_warns_when_empty(self):
+        ok_msg = self._msg(greeks_total=78, greeks_iv_cnt=45)
+        self.assertIn("Greeks <b>78</b> (IV <b>45</b>)", ok_msg)
+        self.assertNotIn("⚠️", ok_msg)
+
+        zero_iv = self._msg(opt_cnt=78, greeks_total=78, greeks_iv_cnt=0)
+        self.assertIn("Greeks <b>78</b> (IV <b>0</b>) ⚠️", zero_iv)
+
+        zero_greeks = self._msg(opt_cnt=78, greeks_total=0, greeks_iv_cnt=0)
+        self.assertIn("Greeks <b>0</b> (IV <b>0</b>) ⚠️", zero_greeks)
+
+    def test_green_status_requires_all_core_tables_and_thor(self):
+        complete = self._msg()
+        self.assertIn("🟢 เก็บข้อมูลครบและบันทึกลง Turso Cloud แล้ว", complete)
+
+        cases = [
+            (dict(fut_cnt=0), "ไม่มี Futures"),
+            (dict(opt_cnt=0), "ไม่มี Options"),
+            (dict(inv_cnt=0), "ไม่มีนักลงทุน"),
+            (dict(mkt_cnt=0), "ไม่มีข้อมูลตลาด"),
+            (dict(thor_rate=None, thor_1m=None, thor_3m=None, thor_6m=None), "ไม่มีข้อมูล THOR"),
+            (dict(fetch_error_count=2), "Options error 2"),
+            (dict(no_data_count=3), "Options ไม่มีข้อมูล 3"),
+        ]
+        for overrides, expected_reason in cases:
+            msg = self._msg(**overrides)
+            self.assertNotIn("🟢", msg, f"Expected non-green for {overrides}")
+            self.assertIn("🟡", msg, f"Expected yellow warning for {overrides}")
+            self.assertIn(expected_reason, msg)
 
     def test_storage_is_not_called_healthy_at_every_level(self):
         low = self._msg(size_mb=4.45)
