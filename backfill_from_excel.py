@@ -10,14 +10,14 @@ to safely fill missing historical dates without overwriting fresh data.
 import os
 import sys
 import re
+import math
 import time
 import datetime
 from pathlib import Path
 
-import requests
 import openpyxl
 
-from tfex_common.turso import execute_pipeline
+from tfex_common.turso import execute_pipeline, parse_result
 from tfex_common.turso import normalize_url as normalize_turso_url
 from tfex_common.turso import to_arg as to_turso_arg
 
@@ -58,7 +58,10 @@ def parse_date(val) -> str | None:
     if not s or s in ("-", "None", "null", "N/A"):
         return None
     if len(s) >= 10 and s[4] == "-" and s[7] == "-":
-        return s[:10]
+        try:
+            return datetime.datetime.strptime(s[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+        except ValueError:
+            pass
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%Y/%m/%d"):
         try:
             return datetime.datetime.strptime(s[:11].strip(), fmt).strftime("%Y-%m-%d")
@@ -74,7 +77,8 @@ def parse_float(val) -> float | None:
     if s in ("", "-", "None", "null", "N/A"):
         return None
     try:
-        return float(s)
+        res = float(s)
+        return res if math.isfinite(res) else None
     except (ValueError, TypeError):
         return None
 
@@ -116,25 +120,17 @@ def get_turso_table_counts(pipeline_url: str, auth_token: str) -> dict[str, int]
         "eod_options_series",
         "eod_thor_rates"
     ]
-    headers = {
-        "Authorization": f"Bearer {auth_token}",
-        "Content-Type": "application/json"
-    }
+    pipeline_url = normalize_turso_url(pipeline_url)
     requests_payload = [{"type": "execute", "stmt": {"sql": f"SELECT COUNT(*) FROM {t}"}} for t in tables]
     requests_payload.append({"type": "close"})
 
-    resp = requests.post(pipeline_url, headers=headers, json={"requests": requests_payload}, timeout=30)
-    if resp.status_code != 200:
-        raise RuntimeError(f"Failed to query table counts ({resp.status_code}): {resp.text}")
-
+    results = execute_pipeline(pipeline_url, auth_token, requests_list=requests_payload, timeout=30)
     counts = {}
-    res_json = resp.json()
-    for t, item in zip(tables, res_json.get("results", [])):
-        try:
-            val = item["response"]["result"]["rows"][0][0]["value"]
-            counts[t] = int(val)
-        except Exception:
-            counts[t] = 0
+    for t, item in zip(tables, results):
+        _, rows = parse_result(item)
+        if not rows or rows[0][0] is None:
+            raise RuntimeError(f"Missing count result for table {t}")
+        counts[t] = int(rows[0][0])
     return counts
 
 def execute_turso_pipeline(pipeline_url: str, auth_token: str, statements: list[dict], batch_size: int = 150):
@@ -189,176 +185,189 @@ def parse_excel_to_statements(excel_path: str) -> tuple[list[dict], dict[str, in
         "eod_thor_rates": 0,
     }
 
-    # 1. Investor Sheets
-    inv_map = {
-        "Investor_Futures": "Equity Index Futures",
-        "Investor_Call": "Equity Index Call Options",
-        "Investor_Put": "Equity Index Put Options",
-    }
-    sql_inv = """
-    INSERT OR IGNORE INTO eod_investor_types (
-        trade_date, category, inst_long, inst_short, inst_net,
-        foreign_long, foreign_short, foreign_net,
-        local_long, local_short, local_net, total_volume
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """
-    for s_name, cat in inv_map.items():
-        if s_name not in wb.sheetnames:
-            continue
-        ws = wb[s_name]
-        rows = list(ws.iter_rows(values_only=True))
-        if len(rows) < 2:
-            continue
-        count = 0
-        for r in rows[1:]:
-            t_date = parse_date(r[0])
-            if not t_date:
-                continue
-            i_long = parse_int(r[1])
-            i_short = parse_int(r[2])
-            i_net = parse_int(r[3])
-            f_long = parse_int(r[4])
-            f_short = parse_int(r[5])
-            f_net = parse_int(r[6])
-            l_long = parse_int(r[7])
-            l_short = parse_int(r[8])
-            l_net = parse_int(r[9])
-            tot_vol = (i_long or 0) + (f_long or 0) + (l_long or 0)
-            statements.append({
-                "sql": sql_inv,
-                "args": [t_date, cat, i_long, i_short, i_net, f_long, f_short, f_net, l_long, l_short, l_net, tot_vol]
-            })
-            count += 1
-        category_counts["eod_investor_types"] += count
-
-    # 2. Market Stats Sheets
-    mkt_map = {
-        "Market_Stats_Futures": ("TXI_F", "SET50_FC"),
-        "Market_Stats_Call": ("TXI_C", "SET50_OEC"),
-        "Market_Stats_Put": ("TXI_P", "SET50_OEP"),
-    }
-    sql_mkt = """
-    INSERT OR IGNORE INTO eod_market_stats (
-        trade_date, market_id, instrument_id, open, high, low,
-        settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """
-    for s_name, (m_id, i_id) in mkt_map.items():
-        if s_name not in wb.sheetnames:
-            continue
-        ws = wb[s_name]
-        rows = list(ws.iter_rows(values_only=True))
-        if len(rows) < 2:
-            continue
-        count = 0
-        for r in rows[1:]:
-            t_date = parse_date(r[0])
-            if not t_date:
-                continue
-            statements.append({
-                "sql": sql_mkt,
-                "args": [
-                    t_date, m_id, i_id,
-                    parse_float(r[1]), parse_float(r[2]), parse_float(r[3]),
-                    parse_float(r[4]), parse_float(r[5]), parse_float(r[6]),
-                    parse_int(r[7]), parse_int(r[8])
-                ]
-            })
-            count += 1
-        category_counts["eod_market_stats"] += count
-
-    # 3. Futures Series Sheets (e.g. S50Z26, S50H27)
-    fut_regex = re.compile(r"^S50[HMUZ]\d{2}$")
-    sql_fut = """
-    INSERT OR IGNORE INTO eod_futures_series (
-        trade_date, series, open, high, low, close,
-        settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """
-    for s_name in sheet_names:
-        if not fut_regex.match(s_name):
-            continue
-        ws = wb[s_name]
-        rows = list(ws.iter_rows(values_only=True))
-        if len(rows) < 2:
-            continue
-        count = 0
-        for r in rows[1:]:
-            t_date = parse_date(r[0])
-            if not t_date:
-                continue
-            statements.append({
-                "sql": sql_fut,
-                "args": [
-                    t_date, s_name,
-                    parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4]),
-                    parse_float(r[5]), parse_float(r[6]), parse_float(r[7]),
-                    parse_int(r[8]), parse_int(r[9])
-                ]
-            })
-            count += 1
-        category_counts["eod_futures_series"] += count
-
-    # 4. Options Series Sheets (e.g. S50Z26C1000)
-    opt_regex = re.compile(r"^(S50[HMUZ]\d{2})([CP])(\d+)$")
-    sql_opt = """
-    INSERT OR IGNORE INTO eod_options_series (
-        trade_date, symbol, series, option_type, strike, open, high, low, close,
-        settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-    """
-    for s_name in sheet_names:
-        match = opt_regex.match(s_name)
-        if not match:
-            continue
-        ser, opt_type, strike_str = match.groups()
-        strike_val = float(strike_str)
-
-        ws = wb[s_name]
-        rows = list(ws.iter_rows(values_only=True))
-        if len(rows) < 2:
-            continue
-        count = 0
-        for r in rows[1:]:
-            t_date = parse_date(r[0])
-            if not t_date:
-                continue
-            statements.append({
-                "sql": sql_opt,
-                "args": [
-                    t_date, s_name, ser, opt_type, strike_val,
-                    parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4]),
-                    parse_float(r[5]), parse_float(r[6]), parse_float(r[7]),
-                    parse_int(r[8]), parse_int(r[9])
-                ]
-            })
-            count += 1
-        category_counts["eod_options_series"] += count
-
-    # 5. THOR Sheet
-    if "THOR" in sheet_names:
-        ws = wb["THOR"]
-        rows = list(ws.iter_rows(values_only=True))
-        sql_thor = """
-        INSERT OR IGNORE INTO eod_thor_rates (
-            trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg
-        ) VALUES (?, ?, ?, ?, ?);
+    try:
+        # 1. Investor Sheets
+        inv_map = {
+            "Investor_Futures": "Equity Index Futures",
+            "Investor_Call": "Equity Index Call Options",
+            "Investor_Put": "Equity Index Put Options",
+        }
+        sql_inv = """
+        INSERT OR IGNORE INTO eod_investor_types (
+            trade_date, category, inst_long, inst_short, inst_net,
+            foreign_long, foreign_short, foreign_net,
+            local_long, local_short, local_net, total_volume
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
-        count = 0
-        if len(rows) >= 2:
+        for s_name, cat in inv_map.items():
+            if s_name not in wb.sheetnames:
+                continue
+            ws = wb[s_name]
+            rows = list(ws.iter_rows(values_only=True))
+            if len(rows) < 2:
+                continue
+            count = 0
             for r in rows[1:]:
+                if not r or len(r) < 10:
+                    continue
+                t_date = parse_date(r[0])
+                if not t_date:
+                    continue
+                i_long = parse_int(r[1])
+                i_short = parse_int(r[2])
+                i_net = parse_int(r[3])
+                f_long = parse_int(r[4])
+                f_short = parse_int(r[5])
+                f_net = parse_int(r[6])
+                l_long = parse_int(r[7])
+                l_short = parse_int(r[8])
+                l_net = parse_int(r[9])
+                tot_vol = (i_long or 0) + (f_long or 0) + (l_long or 0)
+                statements.append({
+                    "sql": sql_inv,
+                    "args": [t_date, cat, i_long, i_short, i_net, f_long, f_short, f_net, l_long, l_short, l_net, tot_vol]
+                })
+                count += 1
+            category_counts["eod_investor_types"] += count
+
+        # 2. Market Stats Sheets
+        mkt_map = {
+            "Market_Stats_Futures": ("TXI_F", "SET50_FC"),
+            "Market_Stats_Call": ("TXI_C", "SET50_OEC"),
+            "Market_Stats_Put": ("TXI_P", "SET50_OEP"),
+        }
+        sql_mkt = """
+        INSERT OR IGNORE INTO eod_market_stats (
+            trade_date, market_id, instrument_id, open, high, low,
+            settlement_price, chg, pct_chg, volume, oi
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        for s_name, (m_id, i_id) in mkt_map.items():
+            if s_name not in wb.sheetnames:
+                continue
+            ws = wb[s_name]
+            rows = list(ws.iter_rows(values_only=True))
+            if len(rows) < 2:
+                continue
+            count = 0
+            for r in rows[1:]:
+                if not r or len(r) < 9:
+                    continue
                 t_date = parse_date(r[0])
                 if not t_date:
                     continue
                 statements.append({
-                    "sql": sql_thor,
+                    "sql": sql_mkt,
                     "args": [
-                        t_date,
-                        parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4])
+                        t_date, m_id, i_id,
+                        parse_float(r[1]), parse_float(r[2]), parse_float(r[3]),
+                        parse_float(r[4]), parse_float(r[5]), parse_float(r[6]),
+                        parse_int(r[7]), parse_int(r[8])
                     ]
                 })
                 count += 1
-        category_counts["eod_thor_rates"] += count
+            category_counts["eod_market_stats"] += count
+
+        # 3. Futures Series Sheets (e.g. S50Z26, S50H27)
+        fut_regex = re.compile(r"^S50[HMUZ]\d{2}$")
+        sql_fut = """
+        INSERT OR IGNORE INTO eod_futures_series (
+            trade_date, series, open, high, low, close,
+            settlement_price, chg, pct_chg, volume, oi
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        for s_name in sheet_names:
+            if not fut_regex.match(s_name):
+                continue
+            ws = wb[s_name]
+            rows = list(ws.iter_rows(values_only=True))
+            if len(rows) < 2:
+                continue
+            count = 0
+            for r in rows[1:]:
+                if not r or len(r) < 10:
+                    continue
+                t_date = parse_date(r[0])
+                if not t_date:
+                    continue
+                statements.append({
+                    "sql": sql_fut,
+                    "args": [
+                        t_date, s_name,
+                        parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4]),
+                        parse_float(r[5]), parse_float(r[6]), parse_float(r[7]),
+                        parse_int(r[8]), parse_int(r[9])
+                    ]
+                })
+                count += 1
+            category_counts["eod_futures_series"] += count
+
+        # 4. Options Series Sheets (e.g. S50Z26C1000)
+        opt_regex = re.compile(r"^(S50[HMUZ]\d{2})([CP])(\d+)$")
+        sql_opt = """
+        INSERT OR IGNORE INTO eod_options_series (
+            trade_date, symbol, series, option_type, strike, open, high, low, close,
+            settlement_price, chg, pct_chg, volume, oi
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        for s_name in sheet_names:
+            match = opt_regex.match(s_name)
+            if not match:
+                continue
+            ser, opt_type, strike_str = match.groups()
+            strike_val = float(strike_str)
+
+            ws = wb[s_name]
+            rows = list(ws.iter_rows(values_only=True))
+            if len(rows) < 2:
+                continue
+            count = 0
+            for r in rows[1:]:
+                if not r or len(r) < 10:
+                    continue
+                t_date = parse_date(r[0])
+                if not t_date:
+                    continue
+                statements.append({
+                    "sql": sql_opt,
+                    "args": [
+                        t_date, s_name, ser, opt_type, strike_val,
+                        parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4]),
+                        parse_float(r[5]), parse_float(r[6]), parse_float(r[7]),
+                        parse_int(r[8]), parse_int(r[9])
+                    ]
+                })
+                count += 1
+            category_counts["eod_options_series"] += count
+
+        # 5. THOR Sheet
+        if "THOR" in sheet_names:
+            ws = wb["THOR"]
+            rows = list(ws.iter_rows(values_only=True))
+            sql_thor = """
+            INSERT OR IGNORE INTO eod_thor_rates (
+                trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg
+            ) VALUES (?, ?, ?, ?, ?);
+            """
+            count = 0
+            if len(rows) >= 2:
+                for r in rows[1:]:
+                    if not r or len(r) < 5:
+                        continue
+                    t_date = parse_date(r[0])
+                    if not t_date:
+                        continue
+                    statements.append({
+                        "sql": sql_thor,
+                        "args": [
+                            t_date,
+                            parse_float(r[1]), parse_float(r[2]), parse_float(r[3]), parse_float(r[4])
+                        ]
+                    })
+                    count += 1
+            category_counts["eod_thor_rates"] += count
+    finally:
+        wb.close()
 
     return statements, category_counts
 

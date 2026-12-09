@@ -47,6 +47,7 @@ from tfex_common.calendar import (  # noqa: E402
 from tfex_common.telegram import send_alert  # noqa: E402
 from tfex_common.turso import execute_pipeline  # noqa: E402
 from tfex_common.turso import normalize_url as normalize_turso_url  # noqa: E402
+from tfex_common.turso import parse_result  # noqa: E402
 from tfex_common.turso import to_arg as to_turso_arg  # noqa: E402
 
 BASE_HEADERS = {
@@ -85,13 +86,15 @@ def load_dotenv(path: str = ".env"):
             except Exception as e:
                 print(f"[WARN] Could not parse .env at {p}: {e}")
 
-def get_active_quarterly_series(ref_time: datetime.datetime = None) -> list[str]:
+def get_active_quarterly_series(ref_time: datetime.datetime | datetime.date = None) -> list[str]:
     """
     Calculate the 2 active quarterly SET50 series (H: Mar, M: Jun, U: Sep, Z: Dec).
     Expiry: Penultimate business day of the quarter month at 16:30 ICT.
     """
     if ref_time is None:
         ref_time = datetime.datetime.now(BKK_TZ)
+    elif isinstance(ref_time, datetime.date) and not isinstance(ref_time, datetime.datetime):
+        ref_time = BKK_TZ.localize(datetime.datetime.combine(ref_time, datetime.time(16, 0, 0)))
     elif ref_time.tzinfo is None:
         ref_time = BKK_TZ.localize(ref_time)
     else:
@@ -124,14 +127,19 @@ def options_collection_failure(
     while every option contract fails, and the run still printed SUCCESS and
     exited 0 — which is exactly how a total options outage goes unnoticed.
     """
-    if opt_records:
-        return None
-    if discovered_count == 0:
-        return "discovered 0 option contracts (market page layout changed?)"
-    return (
-        f"discovered {discovered_count} contracts but collected 0 rows "
-        f"(fetch errors: {fetch_error_count}, no data: {no_data_count})"
-    )
+    if not opt_records:
+        if discovered_count == 0:
+            return "discovered 0 option contracts (market page layout changed?)"
+        return (
+            f"discovered {discovered_count} contracts but collected 0 rows "
+            f"(fetch errors: {fetch_error_count}, no data: {no_data_count})"
+        )
+    if discovered_count > 0 and fetch_error_count > discovered_count * 0.5:
+        return (
+            f"excessive option fetch errors: {fetch_error_count}/{discovered_count} "
+            f"contracts failed ({len(opt_records)} rows collected)"
+        )
+    return None
 
 
 def resolve_target_trade_date(
@@ -210,13 +218,13 @@ def init_tfex_session() -> requests.Session:
     session.headers.update(BASE_HEADERS)
     init_url = "https://www.tfex.co.th/en/market-data/historical-data/trading-statistics-by-series"
     try:
-        resp = session.get(init_url, timeout=15)
+        resp = get_with_retry(session, init_url, timeout=15)
         if resp.status_code == 200:
             print("[TFEX Session] Initialized successfully. Cookies established.")
         else:
             print(f"[TFEX Session] Warning: Initial page status {resp.status_code}")
     except Exception as e:
-        print(f"[TFEX Session] Warning: Failed to pre-fetch cookies: {e}")
+        print(f"[TFEX Session] Warning: Failed to pre-fetch cookies: {type(e).__name__}: {e}")
     return session
 
 
@@ -367,6 +375,7 @@ def fetch_market_stats(session: requests.Session) -> list[dict]:
     ]
 
     results = []
+    errors = []
     headers = {
         "User-Agent": BASE_HEADERS["User-Agent"],
         "Referer": "https://www.tfex.co.th/en/market-data/historical-data/trading-statistics-by-series",
@@ -382,10 +391,25 @@ def fetch_market_stats(session: requests.Session) -> list[dict]:
         print(f"[Section 2] Fetching Market Stats for {market_id}/{inst_id}...")
         resp = get_with_retry(session, api_url, headers=headers, timeout=15)
         if resp.status_code != 200:
-            print(f"[Section 2] Warning: Failed to fetch {market_id}/{inst_id} ({resp.status_code})")
+            msg = f"{market_id}/{inst_id}: HTTP {resp.status_code}"
+            print(f"[Section 2] Error: Failed to fetch {msg}")
+            errors.append(msg)
             continue
 
-        data = resp.json().get("data", [])
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            msg = f"{market_id}/{inst_id}: invalid JSON ({e})"
+            print(f"[Section 2] Error: {msg}")
+            errors.append(msg)
+            continue
+        if not isinstance(payload, dict):
+            msg = f"{market_id}/{inst_id}: unexpected JSON type {type(payload).__name__}"
+            print(f"[Section 2] Error: {msg}")
+            errors.append(msg)
+            continue
+
+        data = payload.get("data") or []
         for item in data:
             raw_date = item.get("date")
             if not raw_date:
@@ -405,6 +429,9 @@ def fetch_market_stats(session: requests.Session) -> list[dict]:
                 "oi": clean_int(item.get("oi")),
             })
 
+    if errors:
+        raise RuntimeError(f"[Section 2] Market stats fetch errors: {'; '.join(errors)}")
+
     print(f"[Section 2] Extracted {len(results)} market stats records across 3 categories.")
     return results
 
@@ -414,6 +441,7 @@ def fetch_futures_series(session: requests.Session, active_series: list[str]) ->
     Fetches JSON API for 2 active series (last 5 trading days).
     """
     results = []
+    errors = []
     headers = {
         "User-Agent": BASE_HEADERS["User-Agent"],
         "Referer": "https://www.tfex.co.th/en/market-data/historical-data/trading-statistics-by-series",
@@ -425,10 +453,25 @@ def fetch_futures_series(session: requests.Session, active_series: list[str]) ->
         print(f"[Section 3] Fetching Futures Series {series}...")
         resp = get_with_retry(session, api_url, headers=headers, timeout=15)
         if resp.status_code != 200:
-            print(f"[Section 3] Warning: Failed to fetch series {series} ({resp.status_code})")
+            msg = f"{series}: HTTP {resp.status_code}"
+            print(f"[Section 3] Error: Failed to fetch series {msg}")
+            errors.append(msg)
             continue
 
-        data = resp.json().get("data", [])
+        try:
+            payload = resp.json()
+        except ValueError as e:
+            msg = f"{series}: invalid JSON ({e})"
+            print(f"[Section 3] Error: {msg}")
+            errors.append(msg)
+            continue
+        if not isinstance(payload, dict):
+            msg = f"{series}: unexpected JSON type {type(payload).__name__}"
+            print(f"[Section 3] Error: {msg}")
+            errors.append(msg)
+            continue
+
+        data = payload.get("data") or []
         # Take the most recent 5 records
         for item in data[:5]:
             raw_date = item.get("date")
@@ -448,6 +491,9 @@ def fetch_futures_series(session: requests.Session, active_series: list[str]) ->
                 "volume": clean_int(item.get("totalVolume")),
                 "oi": clean_int(item.get("oi")),
             })
+
+    if errors:
+        raise RuntimeError(f"[Section 3] Futures series fetch errors: {'; '.join(errors)}")
 
     print(f"[Section 3] Extracted {len(results)} futures series records for {active_series}.")
     return results
@@ -570,7 +616,7 @@ def fetch_thor_rates() -> list[dict]:
     post_soup = soup
     if form and form.get("action"):
         post_url = urllib.parse.urljoin(r.url, form.get("action"))
-        now = datetime.datetime.now()
+        now = datetime.datetime.now(BKK_TZ)
         prev = now - datetime.timedelta(days=45)
 
         vs = soup.find("input", {"id": "__VIEWSTATE"})
@@ -589,12 +635,24 @@ def fetch_thor_rates() -> list[dict]:
                 "drpToYear": f"{now.year}xxxx",
                 "btnSubmit": "Submit",
             }
-            try:
-                r2 = session.post(post_url, data=payload, headers=headers, timeout=15)
+            r2 = None
+            for attempt in range(3):
+                try:
+                    r2 = session.post(post_url, data=payload, headers=headers, timeout=15)
+                except requests.RequestException as e:
+                    if attempt == 2:
+                        print(f"[Section 5] Warning: Form POST failed after 3 attempts, falling back to GET table: {e}")
+                    else:
+                        time.sleep(_retry_delay(None, 1.5, attempt))
+                    continue
                 if r2.status_code == 200:
                     post_soup = BeautifulSoup(r2.text, "html.parser")
-            except Exception as e:
-                print(f"[Section 5] Warning: Form POST failed, falling back to GET table: {e}")
+                    break
+                if r2.status_code in RETRY_STATUS and attempt < 2:
+                    time.sleep(_retry_delay(r2, 1.5, attempt))
+                    continue
+                print(f"[Section 5] Warning: Form POST returned HTTP {r2.status_code}, falling back to GET table.")
+                break
 
     table = post_soup.find("table")
     if not table:
@@ -617,7 +675,8 @@ def fetch_thor_rates() -> list[dict]:
         try:
             dt = datetime.datetime.strptime(date_str, "%d %b %Y")
             trade_date = dt.strftime("%Y-%m-%d")
-        except Exception:
+        except Exception as e:
+            print(f"[Section 5] Warning: Unparseable THOR date header {date_str!r}: {e}")
             continue
 
         thor_records.append({
@@ -627,6 +686,9 @@ def fetch_thor_rates() -> list[dict]:
             "thor_3m_avg": clean_float(r4[idx]) if idx < len(r4) else None,
             "thor_6m_avg": clean_float(r5[idx]) if idx < len(r5) else None,
         })
+
+    if not thor_records:
+        raise ValueError("BOT THOR table yielded 0 valid records")
 
     # Sort descending by trade_date and limit to last 30 business days
     thor_records.sort(key=lambda x: x["trade_date"], reverse=True)
@@ -1006,40 +1068,34 @@ def run_tiered_retention_guard(
     print(f"[RETENTION] Tier 3 (eod_* & daily_rv):   PERMANENT (Strictly untouched)")
 
     if is_turso:
-        headers = {
-            "Authorization": f"Bearer {auth_token}",
-            "Content-Type": "application/json"
-        }
+        pipeline_url = normalize_turso_url(pipeline_url)
         del_reqs = [
-            {"type": "execute", "stmt": {"sql": "DELETE FROM options_snapshots WHERE captured_at_bkk < ?;", "args": [{"type": "text", "value": cutoff_options_str}]}},
-            {"type": "execute", "stmt": {"sql": "DELETE FROM futures_snapshots WHERE captured_at_bkk < ?;", "args": [{"type": "text", "value": cutoff_futures_spot_str}]}},
-            {"type": "execute", "stmt": {"sql": "DELETE FROM spot_snapshots WHERE captured_at_bkk < ?;", "args": [{"type": "text", "value": cutoff_futures_spot_str}]}},
+            {"type": "execute", "stmt": {"sql": "DELETE FROM options_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_options_str)]}},
+            {"type": "execute", "stmt": {"sql": "DELETE FROM futures_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_futures_spot_str)]}},
+            {"type": "execute", "stmt": {"sql": "DELETE FROM spot_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_futures_spot_str)]}},
             {"type": "execute", "stmt": {"sql": "PRAGMA page_count;"}},
             {"type": "execute", "stmt": {"sql": "PRAGMA page_size;"}},
             {"type": "close"}
         ]
         try:
-            r_del = requests.post(pipeline_url, headers=headers, json={"requests": del_reqs}, timeout=30)
-            if r_del.status_code != 200:
-                print(f"[RETENTION] ERROR: Turso retention pipeline failed (HTTP {r_del.status_code})")
-            else:
-                results = r_del.json().get("results", [])
-                for idx, key in enumerate(("options_snapshots", "futures_snapshots", "spot_snapshots")):
-                    if idx >= len(results):
-                        print(f"[RETENTION] ERROR: no result for {key} DELETE")
-                        continue
-                    affected = _pipeline_affected_rows(results[idx])
-                    if affected is None:
-                        print(f"[RETENTION] ERROR: {key} DELETE did not report an affected row count")
-                    deleted_counts[key] = affected
-                if len(results) >= 5:
-                    pc_res, ps_res = results[3], results[4]
-                    if pc_res.get("type") == "ok" and ps_res.get("type") == "ok":
-                        pc = int(pc_res["response"]["result"]["rows"][0][0]["value"])
-                        ps = int(ps_res["response"]["result"]["rows"][0][0]["value"])
-                        print(f"[RETENTION] Post-cleanup DB Size: {(pc * ps) / (1024 * 1024):.2f} MB")
+            results = execute_pipeline(pipeline_url, auth_token, requests_list=del_reqs, timeout=30)
+            for idx, key in enumerate(("options_snapshots", "futures_snapshots", "spot_snapshots")):
+                if idx >= len(results):
+                    raise RuntimeError(f"[RETENTION] Missing result for {key} DELETE")
+                affected = _pipeline_affected_rows(results[idx])
+                if affected is None:
+                    print(f"[RETENTION] ERROR: {key} DELETE did not report an affected row count")
+                deleted_counts[key] = affected
+            if len(results) >= 5:
+                _, pc_rows = parse_result(results[3])
+                _, ps_rows = parse_result(results[4])
+                if pc_rows and ps_rows and pc_rows[0][0] is not None and ps_rows[0][0] is not None:
+                    pc = int(pc_rows[0][0])
+                    ps = int(ps_rows[0][0])
+                    print(f"[RETENTION] Post-cleanup DB Size: {(pc * ps) / (1024 * 1024):.2f} MB")
         except Exception as e:
             print(f"[RETENTION] Error executing Turso tiered retention delete: {type(e).__name__}: {e}")
+            raise
     else:
         target_db = db_file or "eod_tfex.db"
         if os.path.exists(target_db):
@@ -1063,8 +1119,8 @@ def run_tiered_retention_guard(
                 conn.commit()
                 try:
                     cur.execute("VACUUM;")
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[RETENTION] Warning: SQLite VACUUM failed: {type(e).__name__}: {e}")
                 cur.execute("PRAGMA page_count;")
                 pc = cur.fetchone()[0]
                 cur.execute("PRAGMA page_size;")
@@ -1292,10 +1348,7 @@ def send_eod_telegram_alert(
     size_mb = 0.0
 
     if is_turso:
-        headers = {
-            "Authorization": f"Bearer {auth_token}",
-            "Content-Type": "application/json"
-        }
+        pipeline_url = normalize_turso_url(pipeline_url)
         reqs1 = [
             {"type": "execute", "stmt": {"sql": "SELECT MAX(trade_date) FROM eod_futures_series;"}},
             {"type": "execute", "stmt": {"sql": "SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates ORDER BY trade_date DESC LIMIT 1;"}},
@@ -1304,25 +1357,25 @@ def send_eod_telegram_alert(
             {"type": "close"}
         ]
         try:
-            r1 = requests.post(pipeline_url, headers=headers, json={"requests": reqs1}, timeout=20)
-            if r1.status_code == 200:
-                res1 = r1.json()
-                rows0 = res1["results"][0]["response"]["result"]["rows"]
-                if rows0 and rows0[0][0]["type"] != "null":
-                    latest_date = rows0[0][0]["value"]
+            res1 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs1, timeout=20)
+            _, rows0 = parse_result(res1[0])
+            if rows0 and rows0[0][0] is not None:
+                latest_date = rows0[0][0]
 
-                rows1 = res1["results"][1]["response"]["result"]["rows"]
-                if rows1:
-                    r_val = rows1[0]
-                    thor_date = r_val[0]["value"]
-                    thor_rate = clean_float(r_val[1]["value"]) if len(r_val) > 1 else None
-                    thor_1m = clean_float(r_val[2]["value"]) if len(r_val) > 2 else None
-                    thor_3m = clean_float(r_val[3]["value"]) if len(r_val) > 3 else None
-                    thor_6m = clean_float(r_val[4]["value"]) if len(r_val) > 4 else None
+            _, rows1 = parse_result(res1[1])
+            if rows1:
+                r_val = rows1[0]
+                thor_date = r_val[0]
+                thor_rate = clean_float(r_val[1]) if len(r_val) > 1 else None
+                thor_1m = clean_float(r_val[2]) if len(r_val) > 2 else None
+                thor_3m = clean_float(r_val[3]) if len(r_val) > 3 else None
+                thor_6m = clean_float(r_val[4]) if len(r_val) > 4 else None
 
-                pc = int(res1["results"][2]["response"]["result"]["rows"][0][0]["value"])
-                ps = int(res1["results"][3]["response"]["result"]["rows"][0][0]["value"])
-                size_mb = (pc * ps) / (1024 * 1024)
+            _, pc_rows = parse_result(res1[2])
+            _, ps_rows = parse_result(res1[3])
+            pc = int(pc_rows[0][0]) if pc_rows and pc_rows[0][0] is not None else 0
+            ps = int(ps_rows[0][0]) if ps_rows and ps_rows[0][0] is not None else 0
+            size_mb = (pc * ps) / (1024 * 1024)
         except Exception as e:
             print(f"[TELEGRAM] Error retrieving Turso status: {e}")
             return False
@@ -1332,25 +1385,27 @@ def send_eod_telegram_alert(
             return False
 
         reqs2 = [
-            {"type": "execute", "stmt": {"sql": "SELECT notified_at_bkk FROM eod_telegram_log WHERE trade_date = ?;", "args": [{"type": "text", "value": latest_date}]}},
-            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_futures_series WHERE trade_date = ?;", "args": [{"type": "text", "value": latest_date}]}},
-            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_options_series WHERE trade_date = ?;", "args": [{"type": "text", "value": latest_date}]}},
-            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_investor_types WHERE trade_date = ?;", "args": [{"type": "text", "value": latest_date}]}},
-            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", "args": [{"type": "text", "value": latest_date}]}},
+            {"type": "execute", "stmt": {"sql": "SELECT notified_at_bkk FROM eod_telegram_log WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
+            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_futures_series WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
+            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_options_series WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
+            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_investor_types WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
+            {"type": "execute", "stmt": {"sql": "SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", "args": [to_turso_arg(latest_date)]}},
             {"type": "close"}
         ]
         try:
-            r2 = requests.post(pipeline_url, headers=headers, json={"requests": reqs2}, timeout=20)
-            if r2.status_code == 200:
-                res2 = r2.json()
-                log_rows = res2["results"][0]["response"]["result"]["rows"]
-                if log_rows and len(log_rows) > 0:
-                    already_notified = True
-                    prev_notified_at = log_rows[0][0]["value"]
-                fut_cnt = int(res2["results"][1]["response"]["result"]["rows"][0][0]["value"])
-                opt_cnt = int(res2["results"][2]["response"]["result"]["rows"][0][0]["value"])
-                inv_cnt = int(res2["results"][3]["response"]["result"]["rows"][0][0]["value"])
-                mkt_cnt = int(res2["results"][4]["response"]["result"]["rows"][0][0]["value"])
+            res2 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs2, timeout=20)
+            _, log_rows = parse_result(res2[0])
+            if log_rows:
+                already_notified = True
+                prev_notified_at = log_rows[0][0]
+            _, fut_rows = parse_result(res2[1])
+            _, opt_rows = parse_result(res2[2])
+            _, inv_rows = parse_result(res2[3])
+            _, mkt_rows = parse_result(res2[4])
+            fut_cnt = int(fut_rows[0][0])
+            opt_cnt = int(opt_rows[0][0])
+            inv_cnt = int(inv_rows[0][0])
+            mkt_cnt = int(mkt_rows[0][0])
         except Exception as e:
             print(f"[TELEGRAM] Error querying row counts: {e}")
             return False
@@ -1446,14 +1501,14 @@ def send_eod_telegram_alert(
             "stmt": {
                 "sql": sql_log,
                 "args": [
-                    {"type": "text", "value": latest_date},
-                    {"type": "text", "value": now_bkk_str},
-                    {"type": "text", "value": snippet}
+                    to_turso_arg(latest_date),
+                    to_turso_arg(now_bkk_str),
+                    to_turso_arg(snippet),
                 ]
             }
         }, {"type": "close"}]
         try:
-            requests.post(pipeline_url, headers=headers, json={"requests": log_stmt}, timeout=15)
+            execute_pipeline(pipeline_url, auth_token, requests_list=log_stmt, timeout=15)
             print(f"[TELEGRAM] Recorded trade_date {latest_date} in eod_telegram_log.")
         except Exception as e:
             print(f"[TELEGRAM] Warning: Failed to record notification log in Turso: {e}")
@@ -1523,7 +1578,7 @@ def main():
         print(f"[GUARD] Check passed: {reason}. Expected trade_date={target_date.isoformat()}.")
 
     # 2. Determine Active Quarterly Series
-    active_series = get_active_quarterly_series(now_bkk)
+    active_series = get_active_quarterly_series(target_date)
     print(f"[SERIES] Active Quarterly Series (H, M, U, Z): {active_series}")
 
     # 3. Data Collection Pipeline
@@ -1547,19 +1602,20 @@ def main():
     # yesterday's rows and then announced "EOD complete" on Telegram for that
     # stale date. Exit 3 so the external cron trigger can see the failure.
     if not is_non_trading:
-        collected_dates = sorted({
-            r["trade_date"] for r in (fut_series + opt_series) if r.get("trade_date")
-        })
-        if target_date.isoformat() not in collected_dates:
+        fut_dates = sorted({r["trade_date"] for r in fut_series if r.get("trade_date")})
+        opt_dates = sorted({r["trade_date"] for r in opt_series if r.get("trade_date")})
+        collected_dates = sorted(set(fut_dates) | set(opt_dates))
+        target_iso = target_date.isoformat()
+        if target_iso not in fut_dates or target_iso not in opt_dates:
             print(
-                f"[GUARD] STALE: expected trade_date {target_date.isoformat()} but TFEX returned "
-                f"{collected_dates or 'no futures/options rows'}."
+                f"[GUARD] STALE: expected trade_date {target_iso} in both futures and options, "
+                f"but TFEX returned futures={fut_dates or 'none'}, options={opt_dates or 'none'}."
             )
             if args.allow_stale:
                 print("[GUARD] --allow-stale passed: continuing anyway (no success notification guarantee).")
             else:
                 print("[GUARD] Refusing to write/report stale data. Re-run with --allow-stale to override.")
-                notify_stale_refusal(target_date.isoformat(), collected_dates)
+                notify_stale_refusal(target_iso, collected_dates)
                 sys.exit(3)
 
     # 3.6 Options Collection Guard
@@ -1598,14 +1654,13 @@ def main():
         execute_sqlite_local(db_file, statements)
 
     # 5.1 EOD Black-76 Full Greeks Calculation Pipeline
-    try:
-        from greeks_engine import run_eod_greeks_pipeline
-        if turso_url and turso_token:
-            run_eod_greeks_pipeline(pipeline_url=pipeline_url, auth_token=turso_token)
-        else:
-            run_eod_greeks_pipeline(db_file=db_file)
-    except Exception as e:
-        print(f"[GREEKS] Error running EOD Greeks pipeline: {e}")
+    from greeks_engine import run_eod_greeks_pipeline
+    if turso_url and turso_token:
+        greeks_ok = run_eod_greeks_pipeline(pipeline_url=pipeline_url, auth_token=turso_token)
+    else:
+        greeks_ok = run_eod_greeks_pipeline(db_file=db_file)
+    if not greeks_ok:
+        raise RuntimeError("[GREEKS] EOD Greeks pipeline returned False.")
 
     # Summary Audit
     print("=" * 70)

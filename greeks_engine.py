@@ -15,21 +15,22 @@ Strict Fail-Loud / No Silent Defaults:
 import os
 import sys
 import math
+import contextlib
 import argparse
 import datetime
 from datetime import date, time
 from typing import Dict, List, Tuple, Any, Optional
 
 from tfex_common.calendar import get_penultimate_business_day, get_series_expiry_date
-from tfex_common.thor import select_dynamic_thor_rate
-from tfex_common.turso import to_arg as to_turso_arg
-
-# Thailand Timezone
-try:
-    import pytz
-    BKK_TZ = pytz.timezone("Asia/Bangkok")
-except ImportError:
-    BKK_TZ = datetime.timezone(datetime.timedelta(hours=7))
+from tfex_common.constants import BKK_TZ
+from tfex_common.thor import select_dynamic_thor_rate, to_decimal_rate
+from tfex_common.turso import (
+    execute_pipeline,
+    execute_sql,
+    normalize_url as normalize_turso_url,
+    parse_result,
+    to_arg as to_turso_arg,
+)
 
 # SET_HOLIDAYS lives in tfex_common.calendar (shared with every TFEX repo) — see that
 # why a single shared copy matters (this file used to carry an incomplete list,
@@ -202,15 +203,6 @@ CREATE TABLE IF NOT EXISTS eod_options_greeks (
 # 4. GREEKS PROCESSING ENGINE
 # ==============================================================================
 
-# BOT publishes THOR in percent (1.25 == 1.25% p.a.). Never infer the unit from
-# the magnitude of the number: a genuine sub-0.5% rate (or a 6M average in a
-# steep cutting cycle) used to be read as a decimal and inflated x100, silently
-# corrupting IV and every downstream greek.
-THOR_MAX_PCT = 20.0
-
-
-
-
 def compute_greeks_records_for_date(
     trade_date: str,
     options_rows: List[Dict[str, Any]],
@@ -238,7 +230,7 @@ def compute_greeks_records_for_date(
         underlying = series if series.startswith("S50") else f"S50{series}"
         f_price = futures_dict.get(underlying)
 
-        if not f_price or f_price <= 0:
+        if f_price is None or isinstance(f_price, bool) or not math.isfinite(f_price) or f_price <= 0:
             # Underlying price missing -> fail loud by marking as invalid
             greeks_records.append({
                 "trade_date": trade_date, "symbol": symbol, "series": series,
@@ -261,8 +253,10 @@ def compute_greeks_records_for_date(
         # Dynamic contract-specific THOR rate
         if isinstance(thor_rate, dict):
             contract_thor, _ = select_dynamic_thor_rate(thor_rate, dte)
-        elif isinstance(thor_rate, (int, float)) and thor_rate > 0:
-            contract_thor = float(thor_rate)
+        elif isinstance(thor_rate, (int, float)) and not isinstance(thor_rate, bool):
+            contract_thor = to_decimal_rate(thor_rate, "scalar")
+            if contract_thor is None:
+                raise ValueError(f"Invalid THOR rate provided: {thor_rate}")
         else:
             raise ValueError(f"Invalid THOR rate provided: {thor_rate}")
 
@@ -270,7 +264,7 @@ def compute_greeks_records_for_date(
         opt_price = opt.get("settlement_price")
 
         iv = None
-        if opt_price and opt_price > 0:
+        if opt_price is not None and not isinstance(opt_price, bool) and math.isfinite(opt_price) and opt_price > 0:
             iv = calculate_implied_vol(opt_price, f_price, strike, T_years, contract_thor, opt_type)
 
         if iv is not None and iv > 0.0001:
@@ -347,12 +341,12 @@ def run_eod_greeks_pipeline(
     Runs against Turso HTTP Pipeline or local SQLite.
     """
     import sqlite3
-    import requests
-
     now_bkk = datetime.datetime.now(BKK_TZ)
     now_bkk_str = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
 
     is_turso = bool(pipeline_url and auth_token)
+    if is_turso:
+        pipeline_url = normalize_turso_url(pipeline_url)
     print("=" * 70)
     print("EOD BLACK-76 FULL GREEKS CALCULATION ENGINE")
     print(f"Timestamp: {now_bkk_str} | Mode: {'Turso Cloud' if is_turso else 'Local SQLite'}")
@@ -361,35 +355,29 @@ def run_eod_greeks_pipeline(
     # 1. Fetch available trade dates
     dates_to_process = []
     if is_turso:
-        headers = {"Authorization": f"Bearer {auth_token}", "Content-Type": "application/json"}
-        # Ensure schema table exists
-        ensure_req = {"requests": [{"type": "execute", "stmt": {"sql": CREATE_GREEKS_TABLE_SQL}}, {"type": "close"}]}
-        requests.post(pipeline_url, headers=headers, json=ensure_req, timeout=15)
+        execute_sql(pipeline_url, auth_token, CREATE_GREEKS_TABLE_SQL, timeout=15)
 
         if target_date:
             dates_to_process = [target_date]
         else:
             sql_dt = "SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;"
-            r = requests.post(pipeline_url, headers=headers, json={"requests": [{"type": "execute", "stmt": {"sql": sql_dt}}, {"type": "close"}]}, timeout=15)
-            if r.status_code == 200:
-                rows = r.json().get("results", [])[0].get("response", {}).get("result", {}).get("rows", [])
-                dates_to_process = [row[0].get("value") for row in rows if row and row[0].get("value")]
+            _, dt_rows = execute_sql(pipeline_url, auth_token, sql_dt, timeout=15)
+            dates_to_process = [row[0] for row in dt_rows if row and row[0]]
     else:
         target_db = db_file or "eod_tfex.db"
         if not os.path.exists(target_db):
             print(f"[GREEKS] Database file not found: {target_db}")
             return False
-        conn = sqlite3.connect(target_db)
-        cur = conn.cursor()
-        cur.execute(CREATE_GREEKS_TABLE_SQL)
-        conn.commit()
+        with contextlib.closing(sqlite3.connect(target_db)) as conn:
+            cur = conn.cursor()
+            cur.execute(CREATE_GREEKS_TABLE_SQL)
+            conn.commit()
 
-        if target_date:
-            dates_to_process = [target_date]
-        else:
-            cur.execute("SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;")
-            dates_to_process = [r[0] for r in cur.fetchall() if r[0]]
-        conn.close()
+            if target_date:
+                dates_to_process = [target_date]
+            else:
+                cur.execute("SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;")
+                dates_to_process = [r[0] for r in cur.fetchall() if r[0]]
 
     if not dates_to_process:
         print("[GREEKS] No trade dates found in eod_options_series.")
@@ -412,72 +400,67 @@ def run_eod_greeks_pipeline(
             sql_thor = "SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 ORDER BY trade_date DESC LIMIT 1;"
 
             reqs = [
-                {"type": "execute", "stmt": {"sql": sql_opt, "args": [{"type": "text", "value": t_date}]}},
-                {"type": "execute", "stmt": {"sql": sql_fut, "args": [{"type": "text", "value": t_date}]}},
-                {"type": "execute", "stmt": {"sql": sql_thor, "args": [{"type": "text", "value": t_date}]}},
+                {"type": "execute", "stmt": {"sql": sql_opt, "args": [to_turso_arg(t_date)]}},
+                {"type": "execute", "stmt": {"sql": sql_fut, "args": [to_turso_arg(t_date)]}},
+                {"type": "execute", "stmt": {"sql": sql_thor, "args": [to_turso_arg(t_date)]}},
                 {"type": "close"}
             ]
-            r = requests.post(pipeline_url, headers=headers, json={"requests": reqs}, timeout=20)
-            if r.status_code != 200:
-                print(f"[GREEKS] Failed to fetch data from Turso ({r.status_code}): {r.text}")
-                continue
-            res = r.json().get("results", [])
+            res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20)
             # Parse options
-            opt_raw = res[0].get("response", {}).get("result", {}).get("rows", [])
+            _, opt_raw = parse_result(res[0])
             for row in opt_raw:
                 options_rows.append({
-                    "symbol": row[0].get("value"),
-                    "series": row[1].get("value"),
-                    "option_type": row[2].get("value"),
-                    "strike": float(row[3].get("value", 0.0)),
-                    "settlement_price": float(row[4].get("value")) if row[4].get("type") in ("float", "integer") else None,
-                    "close": float(row[5].get("value")) if row[5].get("type") in ("float", "integer") else None,
-                    "oi": int(row[6].get("value")) if row[6].get("type") == "integer" else 0
+                    "symbol": row[0],
+                    "series": row[1],
+                    "option_type": row[2],
+                    "strike": float(row[3]) if row[3] is not None else 0.0,
+                    "settlement_price": float(row[4]) if row[4] is not None else None,
+                    "close": float(row[5]) if row[5] is not None else None,
+                    "oi": int(row[6]) if row[6] is not None else None,
                 })
             # Parse futures
-            fut_raw = res[1].get("response", {}).get("result", {}).get("rows", [])
+            _, fut_raw = parse_result(res[1])
             for row in fut_raw:
-                f_ser = row[0].get("value")
-                settle = float(row[1].get("value")) if row[1].get("type") in ("float", "integer") else None
-                close_p = float(row[2].get("value")) if row[2].get("type") in ("float", "integer") else None
+                f_ser = row[0]
+                settle = float(row[1]) if row[1] is not None else None
+                close_p = float(row[2]) if row[2] is not None else None
                 ref_p = settle if settle and settle > 0 else close_p
                 if f_ser and ref_p:
                     futures_dict[f_ser] = ref_p
                     if not f_ser.startswith("S50"):
                         futures_dict[f"S50{f_ser}"] = ref_p
             # Parse thor
-            thor_raw = res[2].get("response", {}).get("result", {}).get("rows", [])
+            _, thor_raw = parse_result(res[2])
             if thor_raw and thor_raw[0]:
                 r_thor = thor_raw[0]
-                thor_dict["overnight"] = float(r_thor[0].get("value")) if len(r_thor) > 0 and r_thor[0].get("value") is not None else None
-                thor_dict["1m"] = float(r_thor[1].get("value")) if len(r_thor) > 1 and r_thor[1].get("value") is not None else None
-                thor_dict["3m"] = float(r_thor[2].get("value")) if len(r_thor) > 2 and r_thor[2].get("value") is not None else None
-                thor_dict["6m"] = float(r_thor[3].get("value")) if len(r_thor) > 3 and r_thor[3].get("value") is not None else None
+                thor_dict["overnight"] = float(r_thor[0]) if len(r_thor) > 0 and r_thor[0] is not None else None
+                thor_dict["1m"] = float(r_thor[1]) if len(r_thor) > 1 and r_thor[1] is not None else None
+                thor_dict["3m"] = float(r_thor[2]) if len(r_thor) > 2 and r_thor[2] is not None else None
+                thor_dict["6m"] = float(r_thor[3]) if len(r_thor) > 3 and r_thor[3] is not None else None
         else:
-            conn = sqlite3.connect(target_db)
-            cur = conn.cursor()
-            cur.execute("SELECT symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date = ?;", (t_date,))
-            for row in cur.fetchall():
-                options_rows.append({
-                    "symbol": row[0], "series": row[1], "option_type": row[2],
-                    "strike": float(row[3]), "settlement_price": row[4], "close": row[5], "oi": row[6]
-                })
-            cur.execute("SELECT series, settlement_price, close FROM eod_futures_series WHERE trade_date = ?;", (t_date,))
-            for row in cur.fetchall():
-                f_ser = row[0]
-                ref_p = row[1] if row[1] and row[1] > 0 else row[2]
-                if f_ser and ref_p:
-                    futures_dict[f_ser] = ref_p
-                    if not f_ser.startswith("S50"):
-                        futures_dict[f"S50{f_ser}"] = ref_p
-            cur.execute("SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 ORDER BY trade_date DESC LIMIT 1;", (t_date,))
-            tr_row = cur.fetchone()
-            if tr_row:
-                thor_dict["overnight"] = float(tr_row[0]) if len(tr_row) > 0 and tr_row[0] is not None else None
-                thor_dict["1m"] = float(tr_row[1]) if len(tr_row) > 1 and tr_row[1] is not None else None
-                thor_dict["3m"] = float(tr_row[2]) if len(tr_row) > 2 and tr_row[2] is not None else None
-                thor_dict["6m"] = float(tr_row[3]) if len(tr_row) > 3 and tr_row[3] is not None else None
-            conn.close()
+            with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date = ?;", (t_date,))
+                for row in cur.fetchall():
+                    options_rows.append({
+                        "symbol": row[0], "series": row[1], "option_type": row[2],
+                        "strike": float(row[3]), "settlement_price": row[4], "close": row[5], "oi": row[6]
+                    })
+                cur.execute("SELECT series, settlement_price, close FROM eod_futures_series WHERE trade_date = ?;", (t_date,))
+                for row in cur.fetchall():
+                    f_ser = row[0]
+                    ref_p = row[1] if row[1] and row[1] > 0 else row[2]
+                    if f_ser and ref_p:
+                        futures_dict[f_ser] = ref_p
+                        if not f_ser.startswith("S50"):
+                            futures_dict[f"S50{f_ser}"] = ref_p
+                cur.execute("SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 ORDER BY trade_date DESC LIMIT 1;", (t_date,))
+                tr_row = cur.fetchone()
+                if tr_row:
+                    thor_dict["overnight"] = float(tr_row[0]) if len(tr_row) > 0 and tr_row[0] is not None else None
+                    thor_dict["1m"] = float(tr_row[1]) if len(tr_row) > 1 and tr_row[1] is not None else None
+                    thor_dict["3m"] = float(tr_row[2]) if len(tr_row) > 2 and tr_row[2] is not None else None
+                    thor_dict["6m"] = float(tr_row[3]) if len(tr_row) > 3 and tr_row[3] is not None else None
 
         if not any(v is not None and v > 0 for v in thor_dict.values()):
             raise ValueError(f"No valid THOR rate found in eod_thor_rates for {t_date}")
@@ -528,22 +511,19 @@ def run_eod_greeks_pipeline(
                     ]
                     chunk_reqs.append({"type": "execute", "stmt": {"sql": sql_upsert, "args": args}})
                 chunk_reqs.append({"type": "close"})
-                resp = requests.post(pipeline_url, headers=headers, json={"requests": chunk_reqs}, timeout=25)
-                if resp.status_code != 200:
-                    print(f"[GREEKS] Warning: Turso batch failed ({resp.status_code}): {resp.text}")
+                execute_pipeline(pipeline_url, auth_token, requests_list=chunk_reqs, timeout=25)
             print(f"[GREEKS] Successfully persisted {len(greeks_recs)} records to Turso `eod_options_greeks`.")
         else:
-            conn = sqlite3.connect(target_db)
-            cur = conn.cursor()
-            for r in greeks_recs:
-                cur.execute(sql_upsert, (
-                    r["trade_date"], r["symbol"], r["series"], r["option_type"],
-                    r["strike"], r["underlying_futures"], r["dte"], r["thor_rate"],
-                    r["iv"], r["delta"], r["gamma"], r["theta"], r["vega"],
-                    r["vanna"], r["charm"], r["open_interest"], r["updated_at_bkk"]
-                ))
-            conn.commit()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                cur = conn.cursor()
+                for r in greeks_recs:
+                    cur.execute(sql_upsert, (
+                        r["trade_date"], r["symbol"], r["series"], r["option_type"],
+                        r["strike"], r["underlying_futures"], r["dte"], r["thor_rate"],
+                        r["iv"], r["delta"], r["gamma"], r["theta"], r["vega"],
+                        r["vanna"], r["charm"], r["open_interest"], r["updated_at_bkk"]
+                    ))
+                conn.commit()
             print(f"[GREEKS] Successfully committed {len(greeks_recs)} records to local SQLite `eod_options_greeks`.")
 
     print("=" * 70)
@@ -563,7 +543,7 @@ if __name__ == "__main__":
 
     turso_url = os.environ.get("TURSO_DATABASE_URL")
     turso_token = os.environ.get("TURSO_AUTH_TOKEN")
-    pipe_url = f"{turso_url.replace('libsql://', 'https://').rstrip('/')}/v2/pipeline" if turso_url else None
+    pipe_url = normalize_turso_url(turso_url) if turso_url else None
 
     run_eod_greeks_pipeline(
         pipeline_url=pipe_url,

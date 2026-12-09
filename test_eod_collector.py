@@ -565,8 +565,243 @@ class TestTieredRetentionPolicy(unittest.TestCase):
         self.assertEqual(cur.fetchone()[0], 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class TestMainGreeksFailurePropagation(unittest.TestCase):
+    """main() must not swallow Greeks pipeline failures or report EOD success."""
+
+    def _run_main_with_greeks_mock(self, greeks_mock, env=None):
+        import sys
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        env_vars = env if env is not None else {
+            "TELEGRAM_BOT_TOKEN": "123:abc",
+            "TELEGRAM_CHAT_ID": "777",
+        }
+        tg_mock = mock.MagicMock()
+
+        with mock.patch.dict(os.environ, env_vars, clear=True), \
+                mock.patch.object(sys, "argv", ["eod_collector.py", "--local-db", "test_unused.db"]), \
+                mock.patch.object(ec, "load_dotenv"), \
+                mock.patch.object(ec, "resolve_target_trade_date", return_value=(datetime.date(2026, 11, 20), False, "trading day")), \
+                mock.patch.object(ec, "get_active_quarterly_series", return_value=["S50Z26"]), \
+                mock.patch.object(ec, "init_tfex_session", return_value=mock.MagicMock()), \
+                mock.patch.object(ec, "fetch_investor_types", return_value=[]), \
+                mock.patch.object(ec, "fetch_market_stats", return_value=[]), \
+                mock.patch.object(ec, "fetch_futures_series", return_value=[{"trade_date": "2026-11-20", "series": "S50Z26"}]), \
+                mock.patch.object(ec, "fetch_options_series", return_value=([{"trade_date": "2026-11-20", "symbol": "S50Z26C900"}], 0, 0, 1)), \
+                mock.patch.object(ec, "fetch_thor_rates", return_value=[{"trade_date": "2026-11-20"}]), \
+                mock.patch.object(ec, "build_upsert_statements", return_value=[]), \
+                mock.patch.object(ec, "execute_sqlite_local"), \
+                mock.patch.object(ge, "run_eod_greeks_pipeline", greeks_mock), \
+                mock.patch.object(ec, "run_tiered_retention_guard", return_value={"options_snapshots": 0, "futures_snapshots": 0, "spot_snapshots": 0}), \
+                mock.patch.object(ec, "send_eod_telegram_alert", tg_mock), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ec.main()
+        return tg_mock
+
+    def test_greeks_exception_propagates_and_skips_telegram(self):
+        greeks_mock = mock.MagicMock(side_effect=ValueError("No valid THOR rate"))
+        tg_mock = mock.MagicMock()
+        import sys
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "777"}, clear=True), \
+                mock.patch.object(sys, "argv", ["eod_collector.py", "--local-db", "test_unused.db"]), \
+                mock.patch.object(ec, "load_dotenv"), \
+                mock.patch.object(ec, "resolve_target_trade_date", return_value=(datetime.date(2026, 11, 20), False, "trading day")), \
+                mock.patch.object(ec, "get_active_quarterly_series", return_value=["S50Z26"]), \
+                mock.patch.object(ec, "init_tfex_session", return_value=mock.MagicMock()), \
+                mock.patch.object(ec, "fetch_investor_types", return_value=[]), \
+                mock.patch.object(ec, "fetch_market_stats", return_value=[]), \
+                mock.patch.object(ec, "fetch_futures_series", return_value=[{"trade_date": "2026-11-20", "series": "S50Z26"}]), \
+                mock.patch.object(ec, "fetch_options_series", return_value=([{"trade_date": "2026-11-20", "symbol": "S50Z26C900"}], 0, 0, 1)), \
+                mock.patch.object(ec, "fetch_thor_rates", return_value=[{"trade_date": "2026-11-20"}]), \
+                mock.patch.object(ec, "build_upsert_statements", return_value=[]), \
+                mock.patch.object(ec, "execute_sqlite_local"), \
+                mock.patch.object(ge, "run_eod_greeks_pipeline", greeks_mock), \
+                mock.patch.object(ec, "run_tiered_retention_guard", return_value={}), \
+                mock.patch.object(ec, "send_eod_telegram_alert", tg_mock), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                ec.main()
+        tg_mock.assert_not_called()
+
+    def test_greeks_false_return_raises_and_skips_telegram(self):
+        greeks_mock = mock.MagicMock(return_value=False)
+        with self.assertRaises(RuntimeError):
+            self._run_main_with_greeks_mock(greeks_mock)
+
+    def test_greeks_true_return_allows_telegram_alert(self):
+        greeks_mock = mock.MagicMock(return_value=True)
+        tg_mock = self._run_main_with_greeks_mock(greeks_mock)
+        tg_mock.assert_called_once()
+
+
+class TestActiveSeriesTargetDate(unittest.TestCase):
+    """T+1 morning runs after expiry must still include the expiring front series."""
+
+    def test_target_date_on_expiry_day_keeps_front_series(self):
+        # 2026-12-29 is S50Z26 expiry (16:30 ICT). A T+1 morning run on 2026-12-30
+        # 06:15 ICT targets 2026-12-29; passing target_date keeps S50Z26.
+        target_date = datetime.date(2026, 12, 29)
+        self.assertEqual(get_active_quarterly_series(target_date), ["S50Z26", "S50H27"])
+        # Wall-clock 2026-12-30 06:15 ICT would have dropped S50Z26.
+        wall_clock = datetime.datetime(2026, 12, 30, 6, 15, 0)
+        self.assertEqual(get_active_quarterly_series(wall_clock), ["S50H27", "S50M27"])
+
+
+class TestTelegramTursoHandling(unittest.TestCase):
+    """send_eod_telegram_alert must handle Turso NULLs and abort on query failures."""
+
+    def _ok_result(self, cols, rows):
+        def _cell(val):
+            if val is None:
+                return {"type": "null"}
+            if isinstance(val, int):
+                return {"type": "integer", "value": str(val)}
+            if isinstance(val, float):
+                return {"type": "float", "value": val}
+            return {"type": "text", "value": str(val)}
+
+        return {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in cols],
+                    "rows": [[_cell(v) for v in row] for row in rows],
+                }
+            },
+        }
+
+    def test_turso_null_thor_columns_do_not_raise_keyerror(self):
+        import eod_collector as ec
+
+        res1 = [
+            self._ok_result(["max"], [["2026-11-20"]]),
+            self._ok_result(["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                            [["2026-11-20", 1.25, None, None, None]]),
+            self._ok_result(["page_count"], [[100]]),
+            self._ok_result(["page_size"], [[4096]]),
+        ]
+        res2 = [
+            self._ok_result(["notified_at_bkk"], []),
+            self._ok_result(["cnt"], [[2]]),
+            self._ok_result(["cnt"], [[78]]),
+            self._ok_result(["cnt"], [[3]]),
+            self._ok_result(["cnt"], [[3]]),
+        ]
+        res3 = [self._ok_result([], [])]
+
+        with mock.patch.object(ec, "execute_pipeline", side_effect=[res1, res2, res3]), \
+                mock.patch.object(ec, "send_alert", return_value=True) as send_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            sent = ec.send_eod_telegram_alert(
+                bot_token="123:abc",
+                chat_id="777",
+                pipeline_url="libsql://db.turso.io",
+                auth_token="tok",
+                force_notify=True,
+            )
+        self.assertTrue(sent)
+        send_mock.assert_called_once()
+        self.assertIn("ยังไม่พร้อม: 1M, 3M, 6M", send_mock.call_args[0][2])
+
+    def test_turso_count_query_failure_aborts_without_sending(self):
+        import eod_collector as ec
+
+        res1 = [
+            self._ok_result(["max"], [["2026-11-20"]]),
+            self._ok_result(["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                            [["2026-11-20", 1.25, 1.2, 1.2, 1.2]]),
+            self._ok_result(["page_count"], [[100]]),
+            self._ok_result(["page_size"], [[4096]]),
+        ]
+        with mock.patch.object(ec, "execute_pipeline", side_effect=[res1, RuntimeError("Turso HTTP 500")]), \
+                mock.patch.object(ec, "send_alert") as send_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            sent = ec.send_eod_telegram_alert(
+                bot_token="123:abc",
+                chat_id="777",
+                pipeline_url="https://db.turso.io/v2/pipeline",
+                auth_token="tok",
+                force_notify=True,
+            )
+        self.assertFalse(sent)
+        send_mock.assert_not_called()
+
+
+class TestGreeksEngineTursoMigration(unittest.TestCase):
+    """greeks_engine Turso path uses tfex_common.turso, preserves NULL oi, and fails loud."""
+
+    def _ok_result(self, cols, rows):
+        def _cell(val):
+            if val is None:
+                return {"type": "null"}
+            if isinstance(val, int):
+                return {"type": "integer", "value": str(val)}
+            if isinstance(val, float):
+                return {"type": "float", "value": val}
+            return {"type": "text", "value": str(val)}
+
+        return {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in cols],
+                    "rows": [[_cell(v) for v in row] for row in rows],
+                }
+            },
+        }
+
+    def test_turso_null_oi_preserved_and_url_normalized(self):
+        import greeks_engine as ge
+
+        fetch_res = [
+            self._ok_result(["symbol", "series", "option_type", "strike", "settlement_price", "close", "oi"],
+                            [["S50Z26C900", "Z26", "C", 900.0, 25.0, 25.0, None]]),
+            self._ok_result(["series", "settlement_price", "close"],
+                            [["Z26", 920.0, 920.0]]),
+            self._ok_result(["thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                            [[1.25, 1.25, 1.25, 1.25]]),
+        ]
+        write_res = [self._ok_result([], [])]
+
+        with mock.patch.object(ge, "execute_sql", return_value=([], [])) as sql_mock, \
+                mock.patch.object(ge, "execute_pipeline", side_effect=[fetch_res, write_res]) as pipe_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = ge.run_eod_greeks_pipeline(
+                pipeline_url="libsql://db.turso.io",
+                auth_token="tok",
+                target_date="2026-11-20",
+            )
+        self.assertTrue(ok)
+        self.assertEqual(sql_mock.call_args[0][0], "https://db.turso.io/v2/pipeline")
+        # Second execute_pipeline call is the write batch; open_interest (index 15) must be NULL
+        write_reqs = pipe_mock.call_args_list[1].kwargs["requests_list"]
+        self.assertEqual(write_reqs[0]["stmt"]["args"][15], {"type": "null"})
+
+    def test_turso_write_failure_propagates(self):
+        import greeks_engine as ge
+
+        fetch_res = [
+            self._ok_result(["symbol", "series", "option_type", "strike", "settlement_price", "close", "oi"],
+                            [["S50Z26C900", "Z26", "C", 900.0, 25.0, 25.0, 10]]),
+            self._ok_result(["series", "settlement_price", "close"],
+                            [["Z26", 920.0, 920.0]]),
+            self._ok_result(["thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                            [[1.25, 1.25, 1.25, 1.25]]),
+        ]
+        with mock.patch.object(ge, "execute_sql", return_value=([], [])), \
+                mock.patch.object(ge, "execute_pipeline", side_effect=[fetch_res, RuntimeError("Turso write failed")]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                ge.run_eod_greeks_pipeline(
+                    pipeline_url="https://db.turso.io/v2/pipeline",
+                    auth_token="tok",
+                    target_date="2026-11-20",
+                )
+
 
 class TestTursoBatchWriter(unittest.TestCase):
     """
@@ -711,3 +946,330 @@ class TestSuccessMessageHonesty(unittest.TestCase):
         self.assertEqual(ec._short_thai_date("2026-11-20"), "20 พ.ย.")
         self.assertEqual(ec._short_thai_date("not-a-date"), "not-a-date")
         self.assertEqual(ec._clock_bkk("2026-11-23 06:21:14 ICT"), "06:21 ICT")
+
+
+class TestMediumPriorityFixes(unittest.TestCase):
+    """Regression tests for Medium #5-#9."""
+
+    def test_market_stats_and_futures_raise_on_http_or_json_error(self):
+        import eod_collector as ec
+
+        class BadStatusResp:
+            status_code = 403
+            headers = {}
+
+            def json(self):
+                return {}
+
+        class BadJsonResp:
+            status_code = 200
+            headers = {}
+
+            def json(self):
+                raise ValueError("Expecting value")
+
+        class NullDataResp:
+            status_code = 200
+            headers = {}
+
+            def json(self):
+                return {"data": None}
+
+        with mock.patch.object(ec, "get_with_retry", return_value=BadStatusResp()):
+            with self.assertRaises(RuntimeError):
+                ec.fetch_market_stats(mock.MagicMock())
+            with self.assertRaises(RuntimeError):
+                ec.fetch_futures_series(mock.MagicMock(), ["S50Z26"])
+
+        with mock.patch.object(ec, "get_with_retry", return_value=BadJsonResp()):
+            with self.assertRaises(RuntimeError):
+                ec.fetch_market_stats(mock.MagicMock())
+            with self.assertRaises(RuntimeError):
+                ec.fetch_futures_series(mock.MagicMock(), ["S50Z26"])
+
+        with mock.patch.object(ec, "get_with_retry", return_value=NullDataResp()):
+            self.assertEqual(ec.fetch_market_stats(mock.MagicMock()), [])
+            self.assertEqual(ec.fetch_futures_series(mock.MagicMock(), ["S50Z26"]), [])
+
+    def test_fetch_thor_rates_uses_bkk_tz_retries_post_and_raises_on_empty(self):
+        import eod_collector as ec
+
+        html_with_form = """
+        <html><body>
+        <form action="/THOR/en/Home/GetTHORHistoricalLink">
+          <input id="__VIEWSTATE" value="vs" />
+          <input id="__VIEWSTATEGENERATOR" value="vsg" />
+          <input id="__EVENTVALIDATION" value="ev" />
+        </form>
+        <table>
+          <tr><th>A</th><th>B</th><th>20 Nov 2026</th></tr>
+          <tr><td>ON</td><td>%</td><td>1.25</td></tr>
+          <tr><td>x</td><td>x</td><td>x</td></tr>
+          <tr><td>1M</td><td>%</td><td>1.26</td></tr>
+          <tr><td>3M</td><td>%</td><td>1.27</td></tr>
+          <tr><td>6M</td><td>%</td><td>1.28</td></tr>
+        </table>
+        </body></html>
+        """
+        html_no_dates = """
+        <html><body><table>
+          <tr><th>A</th><th>B</th><th>bad-date</th></tr>
+          <tr><td>ON</td><td>%</td><td>1.25</td></tr>
+          <tr><td>x</td><td>x</td><td>x</td></tr>
+          <tr><td>1M</td><td>%</td><td>1.26</td></tr>
+          <tr><td>3M</td><td>%</td><td>1.27</td></tr>
+          <tr><td>6M</td><td>%</td><td>1.28</td></tr>
+        </table></body></html>
+        """
+
+        class Resp:
+            def __init__(self, status_code, text):
+                self.status_code = status_code
+                self.text = text
+                self.url = "https://app.bot.or.th/THOR/en/Home/GetTHORHistoricalLink"
+                self.headers = {}
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+        fake_session = mock.MagicMock()
+        fake_session.post.side_effect = [Resp(500, ""), Resp(200, html_with_form)]
+
+        with mock.patch.object(ec.requests, "Session", return_value=fake_session), \
+                mock.patch.object(ec, "get_with_retry", return_value=Resp(200, html_with_form)), \
+                mock.patch.object(ec.time, "sleep", lambda *_: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            recs = ec.fetch_thor_rates()
+        self.assertEqual(len(recs), 1)
+        self.assertEqual(recs[0]["trade_date"], "2026-11-20")
+        self.assertEqual(fake_session.post.call_count, 2)
+
+        with mock.patch.object(ec.requests, "Session", return_value=mock.MagicMock()), \
+                mock.patch.object(ec, "get_with_retry", return_value=Resp(200, html_no_dates)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(ValueError):
+                ec.fetch_thor_rates()
+
+    def test_date_invariant_requires_target_in_options_and_excessive_errors_fail(self):
+        import sys
+        import eod_collector as ec
+
+        # Options guard fails when >50% of discovered contracts error even if 1 row succeeded
+        reason = ec.options_collection_failure([{"symbol": "S50Z26C900"}], 78, 77, 0)
+        self.assertIsNotNone(reason)
+        self.assertIn("77/78", reason)
+
+        # main() exits 3 when futures are at T but options are stuck at T-1
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(sys, "argv", ["eod_collector.py"]), \
+                mock.patch.object(ec, "load_dotenv"), \
+                mock.patch.object(ec, "resolve_target_trade_date", return_value=(datetime.date(2026, 11, 20), False, "trading day")), \
+                mock.patch.object(ec, "get_active_quarterly_series", return_value=["S50Z26"]), \
+                mock.patch.object(ec, "init_tfex_session", return_value=mock.MagicMock()), \
+                mock.patch.object(ec, "fetch_investor_types", return_value=[]), \
+                mock.patch.object(ec, "fetch_market_stats", return_value=[]), \
+                mock.patch.object(ec, "fetch_futures_series", return_value=[{"trade_date": "2026-11-20", "series": "S50Z26"}]), \
+                mock.patch.object(ec, "fetch_options_series", return_value=([{"trade_date": "2026-11-19", "symbol": "S50Z26C900"}], 0, 0, 1)), \
+                mock.patch.object(ec, "fetch_thor_rates", return_value=[]), \
+                mock.patch.object(ec, "notify_stale_refusal") as stale_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                ec.main()
+        self.assertEqual(ctx.exception.code, 3)
+        stale_mock.assert_called_once()
+
+    def test_scalar_thor_rate_routed_through_to_decimal_rate(self):
+        options_rows = [{
+            "symbol": "S50Z26C900",
+            "series": "Z26",
+            "option_type": "C",
+            "strike": 900.0,
+            "settlement_price": 25.0,
+            "close": 25.0,
+            "oi": 100,
+        }]
+        futures_dict = {"Z26": 920.0, "S50Z26": 920.0}
+
+        recs, val_cnt, _ = compute_greeks_records_for_date(
+            trade_date="2026-11-19",
+            options_rows=options_rows,
+            futures_dict=futures_dict,
+            thor_rate=1.25,
+            now_bkk_str="2026-11-19 18:00:00 ICT",
+        )
+        self.assertEqual(val_cnt, 1)
+        self.assertAlmostEqual(recs[0]["thor_rate"], 0.0125)
+
+        with self.assertRaises(ValueError):
+            compute_greeks_records_for_date(
+                trade_date="2026-11-19",
+                options_rows=options_rows,
+                futures_dict=futures_dict,
+                thor_rate=45.0,
+                now_bkk_str="2026-11-19 18:00:00 ICT",
+            )
+
+    def test_retention_and_backfill_turso_surface_errors(self):
+        import eod_collector as ec
+        import backfill_from_excel as bf
+
+        with mock.patch.object(ec, "execute_pipeline", side_effect=RuntimeError("Turso retention failed")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(RuntimeError):
+                ec.run_tiered_retention_guard(
+                    pipeline_url="libsql://db.turso.io",
+                    auth_token="tok",
+                    ref_date=datetime.date(2026, 11, 19),
+                )
+
+        ok_rows = [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "c"}], "rows": [[{"type": "integer", "value": str(i)}]]}}}
+            for i in range(1, 6)
+        ]
+        with mock.patch.object(bf, "execute_pipeline", return_value=ok_rows):
+            counts = bf.get_turso_table_counts("libsql://db.turso.io", "tok")
+        self.assertEqual(counts["eod_investor_types"], 1)
+        self.assertEqual(counts["eod_thor_rates"], 5)
+
+        with mock.patch.object(bf, "execute_pipeline", side_effect=RuntimeError("Turso HTTP 500")):
+            with self.assertRaises(RuntimeError):
+                bf.get_turso_table_counts("libsql://db.turso.io", "tok")
+
+
+class TestLowPriorityFixes(unittest.TestCase):
+    def test_greeks_engine_constants_and_sqlite_closing(self):
+        import sqlite3
+        import tempfile
+        import greeks_engine as ge
+        from tfex_common.constants import BKK_TZ as COMMON_BKK_TZ
+
+        self.assertIs(ge.BKK_TZ, COMMON_BKK_TZ)
+        self.assertFalse(hasattr(ge, "THOR_MAX_PCT"))
+
+        # Verify sqlite3 connections are closed even when THOR lookup raises ValueError
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            conn = sqlite3.connect(tmp.name)
+            conn.execute("CREATE TABLE eod_options_series (trade_date TEXT, symbol TEXT, series TEXT, option_type TEXT, strike REAL, settlement_price REAL, close REAL, oi INTEGER)")
+            conn.execute("CREATE TABLE eod_futures_series (trade_date TEXT, series TEXT, settlement_price REAL, close REAL)")
+            conn.execute("CREATE TABLE eod_thor_rates (trade_date TEXT, thor_rate REAL, thor_1m_avg REAL, thor_3m_avg REAL, thor_6m_avg REAL)")
+            conn.execute("INSERT INTO eod_options_series VALUES ('2026-11-19', 'S50Z26C900', 'Z26', 'C', 900.0, 25.0, 25.0, 10)")
+            conn.commit()
+            conn.close()
+
+            conns = []
+            orig_connect = sqlite3.connect
+
+            def tracking_connect(*args, **kwargs):
+                c = orig_connect(*args, **kwargs)
+                conns.append(c)
+                return c
+
+            with mock.patch("sqlite3.connect", side_effect=tracking_connect), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    ge.run_eod_greeks_pipeline(db_file=tmp.name, target_date="2026-11-19")
+
+            self.assertGreaterEqual(len(conns), 2)
+            for c in conns:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    c.execute("SELECT 1")
+
+    def test_nan_inf_and_excel_validation(self):
+        import math
+        import tempfile
+        import openpyxl
+        import greeks_engine as ge
+        import backfill_from_excel as bf
+
+        options_rows = [{
+            "symbol": "S50Z26C900",
+            "series": "Z26",
+            "option_type": "C",
+            "strike": 900.0,
+            "settlement_price": 25.0,
+            "oi": 100,
+        }]
+        for bad_f in (float("nan"), float("inf"), float("-inf")):
+            recs, val_cnt, inv_cnt = ge.compute_greeks_records_for_date(
+                trade_date="2026-11-19",
+                options_rows=options_rows,
+                futures_dict={"Z26": bad_f, "S50Z26": bad_f},
+                thor_rate=1.25,
+                now_bkk_str="2026-11-19 18:00:00 ICT",
+            )
+            self.assertEqual(val_cnt, 0)
+            self.assertEqual(inv_cnt, 1)
+            self.assertIsNone(recs[0]["iv"])
+
+        # parse_date rejects invalid calendar dates
+        self.assertIsNone(bf.parse_date("2026-99-99"))
+        self.assertIsNone(bf.parse_date("2026-02-30"))
+        self.assertEqual(bf.parse_date("2026-02-28"), "2026-02-28")
+
+        # parse_float rejects nan/inf
+        self.assertIsNone(bf.parse_float("nan"))
+        self.assertIsNone(bf.parse_float("inf"))
+        self.assertIsNone(bf.parse_float("-inf"))
+        self.assertIsNone(bf.parse_float(float("nan")))
+        self.assertIsNone(bf.parse_float(float("inf")))
+        self.assertAlmostEqual(bf.parse_float("1,234.5"), 1234.5)
+
+        # Short rows in Excel sheets are skipped without IndexError
+        wb = openpyxl.Workbook()
+        ws_thor = wb.active
+        ws_thor.title = "THOR"
+        ws_thor.append(["Date", "THOR"])
+        ws_thor.append(["2026-11-19", 1.25])  # too short (<5)
+        ws_inv = wb.create_sheet("Investor_Futures")
+        ws_inv.append(["Date", "IL", "IS"])
+        ws_inv.append(["2026-11-19", 1, 2])  # too short (<10)
+
+        with tempfile.NamedTemporaryFile(suffix=".xlsx") as tmp:
+            wb.save(tmp.name)
+            wb.close()
+            stmts, counts = bf.parse_excel_to_statements(tmp.name)
+        self.assertEqual(counts["eod_thor_rates"], 0)
+        self.assertEqual(counts["eod_investor_types"], 0)
+        self.assertEqual(len(stmts), 0)
+
+    def test_init_session_retries_and_vacuum_logs_error(self):
+        import sqlite3
+        import tempfile
+        import eod_collector as ec
+
+        resp_503 = mock.MagicMock(status_code=503, headers={})
+        resp_200 = mock.MagicMock(status_code=200, headers={})
+        with mock.patch("requests.Session.get", side_effect=[resp_503, resp_200]) as mock_get, \
+                mock.patch("time.sleep"), \
+                contextlib.redirect_stdout(io.StringIO()) as buf:
+            sess = ec.init_tfex_session()
+        self.assertIsNotNone(sess)
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertIn("Initialized successfully", buf.getvalue())
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            conn = sqlite3.connect(tmp.name)
+            conn.close()
+
+            fake_cur = mock.MagicMock()
+            fake_cur.fetchall.return_value = []
+            fake_cur.fetchone.return_value = (1,)
+
+            def exec_side_effect(sql, *args, **kwargs):
+                if sql.strip().upper().startswith("VACUUM"):
+                    raise sqlite3.OperationalError("disk full")
+                return None
+
+            fake_cur.execute.side_effect = exec_side_effect
+            fake_conn = mock.MagicMock()
+            fake_conn.cursor.return_value = fake_cur
+
+            with mock.patch("sqlite3.connect", return_value=fake_conn), \
+                    contextlib.redirect_stdout(io.StringIO()) as buf:
+                ec.run_tiered_retention_guard(db_file=tmp.name, ref_date=datetime.date(2026, 11, 19))
+            self.assertIn("SQLite VACUUM failed: OperationalError: disk full", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
