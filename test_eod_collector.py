@@ -1765,5 +1765,82 @@ class TestTursoReadOptimizations(unittest.TestCase):
         conn.close()
 
 
+class TestHighPriorityP1Fixes(unittest.TestCase):
+    def test_theta_matches_finite_difference_all_moneyness(self):
+        from greeks_engine import black76_price
+
+        h = 1e-6
+        cases = [
+            (920.0, 920.0, 0.10, 0.02, 0.15, "C"),
+            (920.0, 920.0, 1.00, 0.02, 0.15, "P"),
+            (920.0, 850.0, 1.00, 0.02, 0.18, "C"),
+            (920.0, 1050.0, 1.00, 0.02, 0.22, "P"),
+            # Deep ITM + low vol + high rate where +r*disc*(...) sign makes a clear difference
+            (920.0, 700.0, 1.00, 0.05, 0.05, "C"),
+        ]
+        for F, K, T, r, sig, otype in cases:
+            theta = calculate_black76_full_greeks(F, K, T, r, sig, otype)["theta"]
+            fd = -(
+                black76_price(F, K, T + h, r, sig, otype)
+                - black76_price(F, K, T - h, r, sig, otype)
+            ) / (2.0 * h) / 365.0
+            self.assertAlmostEqual(
+                theta,
+                fd,
+                delta=abs(fd) * 0.005 + 1e-6,
+                msg=f"theta mismatch at F={F}, K={K}, T={T}, otype={otype}",
+            )
+
+    def test_missing_futures_price_resolves_numeric_thor_rate(self):
+        from tfex_common.turso import to_arg as to_turso_arg
+
+        options_rows = [{
+            "symbol": "S50Z26C900",
+            "series": "Z26",
+            "option_type": "C",
+            "strike": 900.0,
+            "settlement_price": 25.0,
+            "oi": 100,
+        }]
+
+        # Case 1: thor_rate is a dict and futures_dict lacks underlying -> float, never dict/str
+        thor_dict = {"overnight": 2.0, "1m": 2.1, "3m": 2.2, "6m": 2.3}
+        recs, val_cnt, inv_cnt = compute_greeks_records_for_date(
+            trade_date="2026-11-19",
+            options_rows=options_rows,
+            futures_dict={},
+            thor_rate=thor_dict,
+            now_bkk_str="2026-11-19 18:00:00 ICT",
+        )
+        self.assertEqual(val_cnt, 0)
+        self.assertEqual(inv_cnt, 1)
+        self.assertIsInstance(recs[0]["thor_rate"], float)
+        self.assertAlmostEqual(recs[0]["thor_rate"], 0.021)
+        self.assertEqual(to_turso_arg(recs[0]["thor_rate"])["type"], "float")
+
+        # Case 2: thor_rate is scalar percent -> converted to decimal float
+        recs_scalar, _, _ = compute_greeks_records_for_date(
+            trade_date="2026-11-19",
+            options_rows=options_rows,
+            futures_dict={},
+            thor_rate=1.25,
+            now_bkk_str="2026-11-19 18:00:00 ICT",
+        )
+        self.assertIsInstance(recs_scalar[0]["thor_rate"], float)
+        self.assertAlmostEqual(recs_scalar[0]["thor_rate"], 0.0125)
+
+        # Case 3: thor_rate is None or empty dict -> None (SQL NULL)
+        for bad_thor in (None, {}):
+            recs_none, _, _ = compute_greeks_records_for_date(
+                trade_date="2026-11-19",
+                options_rows=options_rows,
+                futures_dict={},
+                thor_rate=bad_thor,
+                now_bkk_str="2026-11-19 18:00:00 ICT",
+            )
+            self.assertIsNone(recs_none[0]["thor_rate"])
+            self.assertEqual(to_turso_arg(recs_none[0]["thor_rate"])["type"], "null")
+
+
 if __name__ == "__main__":
     unittest.main()

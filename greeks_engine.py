@@ -137,13 +137,15 @@ def calculate_black76_full_greeks(
 
     if option_type == 'C':
         delta = disc * norm_cdf(d1)
-        theta_raw = - (F * disc * pdf_d1 * sigma) / (2.0 * sqrt_T) - r * disc * (F * norm_cdf(d1) - K * norm_cdf(d2))
+        # theta = -dPrice/dT. dPrice/dT = +[F*disc*n(d1)*sigma/(2*sqrt(T))] - r*Price,
+        # so the discount term carries a PLUS sign (matches pre_market_radar.py and FD).
+        theta_raw = - (F * disc * pdf_d1 * sigma) / (2.0 * sqrt_T) + r * disc * (F * norm_cdf(d1) - K * norm_cdf(d2))
         theta_1d = theta_raw / 365.0
         charm_raw = r * disc * norm_cdf(d1) + disc * pdf_d1 * (d2 / (2.0 * T))
         charm_1d = charm_raw / 365.0
     else:
         delta = -disc * norm_cdf(-d1)
-        theta_raw = - (F * disc * pdf_d1 * sigma) / (2.0 * sqrt_T) - r * disc * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
+        theta_raw = - (F * disc * pdf_d1 * sigma) / (2.0 * sqrt_T) + r * disc * (K * norm_cdf(-d2) - F * norm_cdf(-d1))
         theta_1d = theta_raw / 365.0
         charm_raw = -r * disc * norm_cdf(-d1) + disc * pdf_d1 * (d2 / (2.0 * T))
         charm_1d = charm_raw / 365.0
@@ -231,11 +233,24 @@ def compute_greeks_records_for_date(
         f_price = futures_dict.get(underlying)
 
         if f_price is None or isinstance(f_price, bool) or not math.isfinite(f_price) or f_price <= 0:
-            # Underlying price missing -> fail loud by marking as invalid
+            # Underlying price missing -> fail loud by marking as invalid.
+            # Resolve thor_rate to a float or None so a dict is never coerced to
+            # TEXT when inserted into the REAL column eod_options_greeks.thor_rate.
+            thor_val: Optional[float] = None
+            if isinstance(thor_rate, dict):
+                try:
+                    resolved_thor, _ = select_dynamic_thor_rate(thor_rate, 0)
+                    thor_val = round(resolved_thor, 6)
+                except ValueError:
+                    thor_val = None
+            elif isinstance(thor_rate, (int, float)) and not isinstance(thor_rate, bool):
+                resolved_thor = to_decimal_rate(thor_rate, "scalar")
+                if resolved_thor is not None:
+                    thor_val = round(resolved_thor, 6)
             greeks_records.append({
                 "trade_date": trade_date, "symbol": symbol, "series": series,
                 "option_type": opt_type, "strike": strike, "underlying_futures": underlying,
-                "dte": 0, "thor_rate": thor_rate, "iv": None, "delta": None,
+                "dte": 0, "thor_rate": thor_val, "iv": None, "delta": None,
                 "gamma": None, "theta": None, "vega": None, "vanna": None,
                 "charm": None, "open_interest": oi, "updated_at_bkk": now_bkk_str
             })
