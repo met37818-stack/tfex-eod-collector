@@ -1359,5 +1359,381 @@ class TestLowPriorityFixes(unittest.TestCase):
             self.assertIn("SQLite VACUUM failed: OperationalError: disk full", buf.getvalue())
 
 
+class TestTursoReadOptimizations(unittest.TestCase):
+    """Tests for in-memory Greeks handoff, batched standalone reads, and 1x/day retention + size_mb handoff."""
+
+    def _ok_result(self, cols, rows):
+        def _cell(val):
+            if val is None:
+                return {"type": "null"}
+            if isinstance(val, int) and not isinstance(val, bool):
+                return {"type": "integer", "value": str(val)}
+            if isinstance(val, float):
+                return {"type": "float", "value": val}
+            return {"type": "text", "value": str(val)}
+
+        return {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in cols],
+                    "rows": [[_cell(v) for v in row] for row in rows],
+                }
+            },
+        }
+
+    def test_in_memory_greeks_handoff_skips_all_selects_and_ddl_in_turso_mode(self):
+        import greeks_engine as ge
+
+        opt_series = [
+            {
+                "trade_date": "2026-11-20",
+                "symbol": "S50Z26C900",
+                "series": "S50Z26",
+                "option_type": "C",
+                "strike": 900.0,
+                "open": 24.0,
+                "high": 26.0,
+                "low": 24.0,
+                "close": 25.0,
+                "settlement_price": 25.0,
+                "chg": 1.0,
+                "pct_chg": 4.0,
+                "volume": 10,
+                "oi": 100,
+            },
+            {
+                "trade_date": "2026-11-19",
+                "symbol": "S50Z26C900",
+                "series": "S50Z26",
+                "option_type": "C",
+                "strike": 900.0,
+                "open": 23.0,
+                "high": 24.0,
+                "low": 23.0,
+                "close": 24.0,
+                "settlement_price": 24.0,
+                "chg": 0.5,
+                "pct_chg": 2.0,
+                "volume": 5,
+                "oi": 90,
+            },
+        ]
+        # Include settlement_price=None on 2026-11-19 to verify close fallback
+        fut_series = [
+            {"trade_date": "2026-11-20", "series": "S50Z26", "settlement_price": 920.0, "close": 918.0},
+            {"trade_date": "2026-11-19", "series": "S50Z26", "settlement_price": None, "close": 915.0},
+        ]
+        # THOR only published on 2026-11-18 -> both dates must match <= t_date
+        thor_rates = [
+            {"trade_date": "2026-11-18", "thor_rate": 1.25, "thor_1m_avg": 1.24, "thor_3m_avg": 1.23, "thor_6m_avg": 1.22},
+        ]
+
+        with mock.patch.object(ge, "execute_sql") as sql_mock, \
+                mock.patch.object(ge, "execute_pipeline", return_value=[self._ok_result([], [])]) as pipe_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = ge.run_eod_greeks_pipeline(
+                pipeline_url="libsql://db.turso.io",
+                auth_token="tok",
+                opt_series=opt_series,
+                fut_series=fut_series,
+                thor_rates=thor_rates,
+                skip_ddl=True,
+            )
+
+        self.assertTrue(ok)
+        # Zero DDL or date-discovery SELECTs
+        sql_mock.assert_not_called()
+        # Only 2 write pipeline calls (one per date), zero read pipeline calls
+        self.assertEqual(pipe_mock.call_count, 2)
+        for call in pipe_mock.call_args_list:
+            reqs = call.kwargs["requests_list"]
+            sqls = [r["stmt"]["sql"] for r in reqs if r["type"] == "execute"]
+            self.assertTrue(all("INSERT OR REPLACE INTO eod_options_greeks" in s for s in sqls))
+
+    def test_in_memory_and_standalone_sqlite_produce_identical_greeks(self):
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        opt_series = [
+            {
+                "trade_date": "2026-11-20", "symbol": "S50Z26C900", "series": "S50Z26",
+                "option_type": "C", "strike": 900.0, "open": None, "high": None, "low": None,
+                "close": 25.0, "settlement_price": 25.0, "chg": None, "pct_chg": None,
+                "volume": 10, "oi": 100,
+            },
+            {
+                "trade_date": "2026-11-19", "symbol": "S50Z26P900", "series": "S50Z26",
+                "option_type": "P", "strike": 900.0, "open": None, "high": None, "low": None,
+                "close": 12.0, "settlement_price": 12.0, "chg": None, "pct_chg": None,
+                "volume": 5, "oi": 50,
+            },
+        ]
+        fut_series = [
+            {"trade_date": "2026-11-20", "series": "S50Z26", "open": None, "high": None, "low": None, "close": 918.0, "settlement_price": 920.0, "chg": None, "pct_chg": None, "volume": 1, "oi": 1},
+            {"trade_date": "2026-11-19", "series": "S50Z26", "open": None, "high": None, "low": None, "close": 915.0, "settlement_price": None, "chg": None, "pct_chg": None, "volume": 1, "oi": 1},
+        ]
+        thor_rates = [
+            {"trade_date": "2026-11-18", "thor_rate": 1.25, "thor_1m_avg": 1.24, "thor_3m_avg": 1.23, "thor_6m_avg": 1.22},
+        ]
+
+        stmts = ec.build_upsert_statements([], [], fut_series, opt_series, thor_rates)
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp_a, \
+                tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp_b:
+            db_a, db_b = tmp_a.name, tmp_b.name
+
+        try:
+            ec.execute_sqlite_local(db_a, stmts)
+            ec.execute_sqlite_local(db_b, stmts)
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(ge.run_eod_greeks_pipeline(db_file=db_a))
+                self.assertTrue(
+                    ge.run_eod_greeks_pipeline(
+                        db_file=db_b,
+                        opt_series=opt_series,
+                        fut_series=fut_series,
+                        thor_rates=thor_rates,
+                        skip_ddl=True,
+                    )
+                )
+
+            cols = "trade_date, symbol, series, option_type, strike, underlying_futures, dte, thor_rate, iv, delta, gamma, theta, vega, vanna, charm, open_interest"
+            with contextlib.closing(sqlite3.connect(db_a)) as ca, contextlib.closing(sqlite3.connect(db_b)) as cb:
+                rows_a = ca.execute(f"SELECT {cols} FROM eod_options_greeks ORDER BY trade_date, symbol").fetchall()
+                rows_b = cb.execute(f"SELECT {cols} FROM eod_options_greeks ORDER BY trade_date, symbol").fetchall()
+            self.assertEqual(len(rows_a), 2)
+            self.assertEqual(rows_a, rows_b)
+        finally:
+            for p in (db_a, db_b):
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_batched_standalone_turso_reads_use_single_pipeline_for_multiple_dates(self):
+        import greeks_engine as ge
+
+        dt_rows = [["2026-11-20"], ["2026-11-19"]]
+        batched_fetch_res = [
+            self._ok_result(
+                ["trade_date", "symbol", "series", "option_type", "strike", "settlement_price", "close", "oi"],
+                [
+                    ["2026-11-20", "S50Z26C900", "Z26", "C", 900.0, 25.0, 25.0, 10],
+                    ["2026-11-19", "S50Z26C900", "Z26", "C", 900.0, 24.0, 24.0, 9],
+                ],
+            ),
+            self._ok_result(
+                ["trade_date", "series", "settlement_price", "close"],
+                [
+                    ["2026-11-20", "Z26", 920.0, 920.0],
+                    ["2026-11-19", "Z26", None, 915.0],
+                ],
+            ),
+            self._ok_result(
+                ["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                [
+                    ["2026-11-20", 1.30, 1.28, 1.27, 1.26],
+                    ["2026-11-18", 1.25, 1.24, 1.23, 1.22],
+                ],
+            ),
+        ]
+        write_res = [self._ok_result([], [])]
+
+        with mock.patch.object(ge, "execute_sql", side_effect=[([], []), ([], dt_rows)]) as sql_mock, \
+                mock.patch.object(ge, "execute_pipeline", side_effect=[batched_fetch_res, write_res, write_res]) as pipe_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = ge.run_eod_greeks_pipeline(
+                pipeline_url="https://db.turso.io/v2/pipeline",
+                auth_token="tok",
+            )
+
+        self.assertTrue(ok)
+        self.assertEqual(sql_mock.call_count, 2)
+        # 1 batched read pipeline call + 2 write pipeline calls = 3 total (previously 5+ reads)
+        self.assertEqual(pipe_mock.call_count, 3)
+        read_reqs = pipe_mock.call_args_list[0].kwargs["requests_list"]
+        self.assertIn("WHERE trade_date IN (?, ?)", read_reqs[0]["stmt"]["sql"])
+        self.assertIn("WHERE trade_date IN (?, ?)", read_reqs[1]["stmt"]["sql"])
+        thor_stmt = read_reqs[2]["stmt"]
+        self.assertNotIn("LIMIT 30", thor_stmt["sql"])
+        self.assertIn("COALESCE((SELECT MAX(trade_date) FROM eod_thor_rates WHERE trade_date <= ?", thor_stmt["sql"])
+        self.assertEqual(
+            [a["value"] for a in thor_stmt["args"]],
+            ["2026-11-19", "2026-11-20"],
+        )
+
+    def test_standalone_multi_date_sqlite_wide_gap_thor_lookup(self):
+        import greeks_engine as ge
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        try:
+            conn = sqlite3.connect(tmp.name)
+            cur = conn.cursor()
+            cur.execute(
+                "CREATE TABLE eod_options_series ("
+                "trade_date TEXT, symbol TEXT, series TEXT, option_type TEXT, "
+                "strike REAL, settlement_price REAL, close REAL, oi INTEGER)"
+            )
+            cur.execute(
+                "CREATE TABLE eod_futures_series ("
+                "trade_date TEXT, series TEXT, settlement_price REAL, close REAL)"
+            )
+            cur.execute(
+                "CREATE TABLE eod_thor_rates ("
+                "trade_date TEXT, thor_rate REAL, thor_1m_avg REAL, thor_3m_avg REAL, thor_6m_avg REAL)"
+            )
+            cur.execute(
+                "CREATE TABLE eod_options_greeks ("
+                "trade_date TEXT, symbol TEXT, series TEXT, option_type TEXT, strike REAL, "
+                "underlying_futures REAL, dte INTEGER, thor_rate REAL, iv REAL, "
+                "delta REAL, gamma REAL, theta REAL, vega REAL, vanna REAL, charm REAL, "
+                "open_interest INTEGER, updated_at_bkk TEXT, "
+                "PRIMARY KEY (trade_date, symbol))"
+            )
+
+            # Target dates span >30 THOR rows: min='2026-09-10' (needs '2026-09-01'), max='2026-11-15'
+            cur.execute("INSERT INTO eod_thor_rates VALUES ('2026-09-01', 1.15, 1.15, 1.15, 1.15)")
+            start_dt = datetime.date(2026, 9, 15)
+            for i in range(40):
+                d_str = (start_dt + datetime.timedelta(days=i)).strftime("%Y-%m-%d")
+                cur.execute("INSERT INTO eod_thor_rates VALUES (?, 1.40, 1.40, 1.40, 1.40)", (d_str,))
+            cur.execute("INSERT INTO eod_thor_rates VALUES ('2026-11-15', 1.50, 1.50, 1.50, 1.50)")
+
+            cur.execute("INSERT INTO eod_futures_series VALUES ('2026-09-10', 'Z26', 900.0, 900.0)")
+            cur.execute("INSERT INTO eod_futures_series VALUES ('2026-11-15', 'Z26', 920.0, 920.0)")
+            cur.execute("INSERT INTO eod_options_series VALUES ('2026-09-10', 'S50Z26C900', 'Z26', 'C', 900.0, 30.0, 30.0, 10)")
+            cur.execute("INSERT INTO eod_options_series VALUES ('2026-11-15', 'S50Z26C900', 'Z26', 'C', 900.0, 32.0, 32.0, 12)")
+            conn.commit()
+            conn.close()
+
+            with contextlib.redirect_stdout(io.StringIO()):
+                ok = ge.run_eod_greeks_pipeline(db_file=tmp.name)
+            self.assertTrue(ok)
+
+            conn = sqlite3.connect(tmp.name)
+            rows = conn.execute(
+                "SELECT trade_date, thor_rate FROM eod_options_greeks ORDER BY trade_date ASC"
+            ).fetchall()
+            conn.close()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0][0], "2026-09-10")
+            self.assertAlmostEqual(rows[0][1], 0.0115)
+            self.assertEqual(rows[1][0], "2026-11-15")
+            self.assertAlmostEqual(rows[1][1], 0.0150)
+        finally:
+            if os.path.exists(tmp.name):
+                os.unlink(tmp.name)
+
+    def test_should_run_retention_guard_window_and_flags(self):
+        import eod_collector as ec
+
+        bkk_tz = ec.BKK_TZ
+        t_2100 = datetime.datetime(2026, 11, 20, 21, 0, tzinfo=bkk_tz)
+        t_0100 = datetime.datetime(2026, 11, 21, 1, 0, tzinfo=bkk_tz)
+        t_0615 = datetime.datetime(2026, 11, 21, 6, 15, tzinfo=bkk_tz)
+
+        self.assertFalse(ec.should_run_retention_guard(t_2100))
+        self.assertFalse(ec.should_run_retention_guard(t_0100))
+        self.assertTrue(ec.should_run_retention_guard(t_0615))
+        self.assertTrue(ec.should_run_retention_guard(t_2100, force=True))
+        self.assertTrue(ec.should_run_retention_guard(t_0100, notify=True))
+
+        # Exact boundary checks matching Telegram 05:30-07:30 ICT inclusive window
+        self.assertFalse(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 5, 29, 59, tzinfo=bkk_tz)))
+        self.assertTrue(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 5, 30, 0, tzinfo=bkk_tz)))
+        self.assertTrue(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 7, 30, 0, tzinfo=bkk_tz)))
+        self.assertFalse(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 7, 30, 1, tzinfo=bkk_tz)))
+
+        # UTC-aware datetimes are normalized to BKK_TZ (UTC+7)
+        utc_tz = datetime.timezone.utc
+        self.assertTrue(ec.should_run_retention_guard(datetime.datetime(2026, 11, 20, 23, 15, 0, tzinfo=utc_tz)))
+        self.assertFalse(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 0, 30, 1, tzinfo=utc_tz)))
+
+    def test_main_skips_retention_outside_morning_window_and_passes_size_mb_inside(self):
+        import sys
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        def run_main_at(dt_bkk):
+            ret_mock = mock.MagicMock(return_value={
+                "options_snapshots": 2, "futures_snapshots": 0, "spot_snapshots": 0, "size_mb": 42.5,
+            })
+            tg_mock = mock.MagicMock()
+            greeks_mock = mock.MagicMock(return_value=True)
+            fake_dt_cls = mock.MagicMock(wraps=datetime.datetime)
+            fake_dt_cls.now.return_value = dt_bkk
+
+            with mock.patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "123:abc", "TELEGRAM_CHAT_ID": "777"}, clear=True), \
+                    mock.patch.object(sys, "argv", ["eod_collector.py", "--local-db", "test_unused.db"]), \
+                    mock.patch.object(ec, "load_dotenv"), \
+                    mock.patch.object(ec.datetime, "datetime", fake_dt_cls), \
+                    mock.patch.object(ec, "resolve_target_trade_date", return_value=(datetime.date(2026, 11, 20), False, "trading day")), \
+                    mock.patch.object(ec, "get_active_quarterly_series", return_value=["S50Z26"]), \
+                    mock.patch.object(ec, "init_tfex_session", return_value=mock.MagicMock()), \
+                    mock.patch.object(ec, "fetch_investor_types", return_value=[]), \
+                    mock.patch.object(ec, "fetch_market_stats", return_value=[]), \
+                    mock.patch.object(ec, "fetch_futures_series", return_value=[{"trade_date": "2026-11-20", "series": "S50Z26"}]), \
+                    mock.patch.object(ec, "fetch_options_series", return_value=([{"trade_date": "2026-11-20", "symbol": "S50Z26C900"}], 0, 0, 1)), \
+                    mock.patch.object(ec, "fetch_thor_rates", return_value=[{"trade_date": "2026-11-20"}]), \
+                    mock.patch.object(ec, "build_upsert_statements", return_value=[]), \
+                    mock.patch.object(ec, "execute_sqlite_local"), \
+                    mock.patch.object(ge, "run_eod_greeks_pipeline", greeks_mock), \
+                    mock.patch.object(ec, "run_tiered_retention_guard", ret_mock), \
+                    mock.patch.object(ec, "send_eod_telegram_alert", tg_mock), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                ec.main()
+            return ret_mock, tg_mock, greeks_mock
+
+        # 21:00 ICT -> retention skipped, Greeks still gets in-memory handoff + skip_ddl=True
+        ret_21, tg_21, greeks_21 = run_main_at(datetime.datetime(2026, 11, 20, 21, 0, tzinfo=ec.BKK_TZ))
+        ret_21.assert_not_called()
+        self.assertIsNone(tg_21.call_args.kwargs["retention_stats"])
+        self.assertIsNone(tg_21.call_args.kwargs["size_mb"])
+        self.assertTrue(greeks_21.call_args.kwargs["skip_ddl"])
+        self.assertIsNotNone(greeks_21.call_args.kwargs["opt_series"])
+
+        # 06:15 ICT -> retention runs once and size_mb is passed to Telegram alert
+        ret_06, tg_06, _ = run_main_at(datetime.datetime(2026, 11, 21, 6, 15, tzinfo=ec.BKK_TZ))
+        ret_06.assert_called_once()
+        self.assertEqual(tg_06.call_args.kwargs["size_mb"], 42.5)
+
+    def test_telegram_alert_skips_pragma_when_size_mb_provided(self):
+        import eod_collector as ec
+
+        res1 = [
+            self._ok_result(["max"], [["2026-11-20"]]),
+            self._ok_result(["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"],
+                            [["2026-11-20", 1.25, 1.20, 1.30, 1.40]]),
+        ]
+        res2 = [
+            self._ok_result(["notified_at_bkk"], []),
+            self._ok_result(["cnt"], [[2]]),
+            self._ok_result(["cnt"], [[78]]),
+            self._ok_result(["cnt"], [[3]]),
+            self._ok_result(["cnt"], [[3]]),
+            self._ok_result(["total", "iv_cnt"], [[78, 45]]),
+        ]
+        res3 = [self._ok_result([], [])]
+
+        with mock.patch.object(ec, "execute_pipeline", side_effect=[res1, res2, res3]) as pipe_mock, \
+                mock.patch.object(ec, "send_alert", return_value=True) as send_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            sent = ec.send_eod_telegram_alert(
+                bot_token="123:abc",
+                chat_id="777",
+                pipeline_url="https://db.turso.io/v2/pipeline",
+                auth_token="tok",
+                force_notify=True,
+                size_mb=123.4,
+            )
+
+        self.assertTrue(sent)
+        reqs1 = pipe_mock.call_args_list[0].kwargs["requests_list"]
+        sqls1 = [r["stmt"]["sql"] for r in reqs1 if r["type"] == "execute"]
+        self.assertEqual(len(sqls1), 2)
+        self.assertFalse(any("PRAGMA" in s for s in sqls1))
+        self.assertIn("123.4 / 5120 MB", send_mock.call_args[0][2])
+
+
 if __name__ == "__main__":
     unittest.main()

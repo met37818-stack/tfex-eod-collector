@@ -1024,6 +1024,27 @@ def _clock_bkk(now_bkk_str: str) -> str:
     return str(now_bkk_str or "").strip()
 
 
+MORNING_WINDOW_START = datetime.time(5, 30)
+MORNING_WINDOW_END = datetime.time(7, 30)
+
+
+def should_run_retention_guard(
+    now_bkk: datetime.datetime,
+    force: bool = False,
+    notify: bool = False,
+) -> bool:
+    """
+    Retention cutoffs are midnight dates (YYYY-MM-DD 00:00:00), so running
+    cleanup once per day on the 06:15 ICT window (05:30-07:30 ICT, inclusive) —
+    or when explicitly forced via --force / --notify — avoids redundant 3x/day scans.
+    """
+    if force or notify:
+        return True
+    curr_dt = now_bkk.astimezone(BKK_TZ) if now_bkk.tzinfo is not None else now_bkk
+    curr_time = curr_dt.time()
+    return MORNING_WINDOW_START <= curr_time <= MORNING_WINDOW_END
+
+
 def run_tiered_retention_guard(
     pipeline_url: str = None,
     auth_token: str = None,
@@ -1054,7 +1075,8 @@ def run_tiered_retention_guard(
         "futures_snapshots": None,
         "spot_snapshots": None,
         "cutoff_options": cutoff_options_str,
-        "cutoff_futures_spot": cutoff_futures_spot_str
+        "cutoff_futures_spot": cutoff_futures_spot_str,
+        "size_mb": None,
     }
 
     is_turso = bool(pipeline_url and auth_token)
@@ -1092,7 +1114,9 @@ def run_tiered_retention_guard(
                 if pc_rows and ps_rows and pc_rows[0][0] is not None and ps_rows[0][0] is not None:
                     pc = int(pc_rows[0][0])
                     ps = int(ps_rows[0][0])
-                    print(f"[RETENTION] Post-cleanup DB Size: {(pc * ps) / (1024 * 1024):.2f} MB")
+                    size_mb = (pc * ps) / (1024 * 1024)
+                    deleted_counts["size_mb"] = size_mb
+                    print(f"[RETENTION] Post-cleanup DB Size: {size_mb:.2f} MB")
         except Exception as e:
             print(f"[RETENTION] Error executing Turso tiered retention delete: {type(e).__name__}: {e}")
             raise
@@ -1126,7 +1150,9 @@ def run_tiered_retention_guard(
                 cur.execute("PRAGMA page_size;")
                 ps = cur.fetchone()[0]
                 conn.close()
-                print(f"[RETENTION] Post-cleanup DB Size: {(pc * ps) / (1024 * 1024):.2f} MB")
+                size_mb = (pc * ps) / (1024 * 1024)
+                deleted_counts["size_mb"] = size_mb
+                print(f"[RETENTION] Post-cleanup DB Size: {size_mb:.2f} MB")
             except Exception as e:
                 print(f"[RETENTION] Error executing local SQLite tiered retention delete: {type(e).__name__}: {e}")
         else:
@@ -1331,7 +1357,8 @@ def send_eod_telegram_alert(
     force_notify: bool = False,
     fetch_error_count: int = 0,
     no_data_count: int = 0,
-    retention_stats: Optional[Dict[str, Any]] = None
+    retention_stats: Optional[Dict[str, Any]] = None,
+    size_mb: Optional[float] = None,
 ) -> bool:
     """
     Sends EOD data collection summary alert to Telegram on Mon-Fri morning (05:30 - 07:30 ICT).
@@ -1354,9 +1381,7 @@ def send_eod_telegram_alert(
 
         # 2. Check Time Window (05:30 - 07:30 ICT)
         curr_time = now_bkk.time()
-        start_w = datetime.time(5, 30)
-        end_w = datetime.time(7, 30)
-        if not (start_w <= curr_time <= end_w):
+        if not (MORNING_WINDOW_START <= curr_time <= MORNING_WINDOW_END):
             print(f"[TELEGRAM] Skipped: Current time {curr_time.strftime('%H:%M')} is outside the 05:30-07:30 notification window.")
             return False
     else:
@@ -1377,17 +1402,25 @@ def send_eod_telegram_alert(
     thor_3m = None
     thor_6m = None
     thor_date = None
-    size_mb = 0.0
+
+    resolved_size_mb = size_mb
+    if resolved_size_mb is None and isinstance(retention_stats, dict):
+        resolved_size_mb = retention_stats.get("size_mb")
+    db_size_mb = float(resolved_size_mb) if resolved_size_mb is not None else 0.0
 
     if is_turso:
         pipeline_url = normalize_turso_url(pipeline_url)
         reqs1 = [
             {"type": "execute", "stmt": {"sql": "SELECT MAX(trade_date) FROM eod_futures_series;"}},
             {"type": "execute", "stmt": {"sql": "SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates ORDER BY trade_date DESC LIMIT 1;"}},
-            {"type": "execute", "stmt": {"sql": "PRAGMA page_count;"}},
-            {"type": "execute", "stmt": {"sql": "PRAGMA page_size;"}},
-            {"type": "close"}
         ]
+        if resolved_size_mb is None:
+            reqs1.extend([
+                {"type": "execute", "stmt": {"sql": "PRAGMA page_count;"}},
+                {"type": "execute", "stmt": {"sql": "PRAGMA page_size;"}},
+            ])
+        reqs1.append({"type": "close"})
+
         try:
             res1 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs1, timeout=20)
             _, rows0 = parse_result(res1[0])
@@ -1403,11 +1436,12 @@ def send_eod_telegram_alert(
                 thor_3m = clean_float(r_val[3]) if len(r_val) > 3 else None
                 thor_6m = clean_float(r_val[4]) if len(r_val) > 4 else None
 
-            _, pc_rows = parse_result(res1[2])
-            _, ps_rows = parse_result(res1[3])
-            pc = int(pc_rows[0][0]) if pc_rows and pc_rows[0][0] is not None else 0
-            ps = int(ps_rows[0][0]) if ps_rows and ps_rows[0][0] is not None else 0
-            size_mb = (pc * ps) / (1024 * 1024)
+            if resolved_size_mb is None:
+                _, pc_rows = parse_result(res1[2])
+                _, ps_rows = parse_result(res1[3])
+                pc = int(pc_rows[0][0]) if pc_rows and pc_rows[0][0] is not None else 0
+                ps = int(ps_rows[0][0]) if ps_rows and ps_rows[0][0] is not None else 0
+                db_size_mb = (pc * ps) / (1024 * 1024)
         except Exception as e:
             print(f"[TELEGRAM] Error retrieving Turso status: {e}")
             return False
@@ -1494,11 +1528,12 @@ def send_eod_telegram_alert(
                 thor_3m = clean_float(t_row[3]) if len(t_row) > 3 else None
                 thor_6m = clean_float(t_row[4]) if len(t_row) > 4 else None
 
-            cur.execute("PRAGMA page_count;")
-            pc = cur.fetchone()[0]
-            cur.execute("PRAGMA page_size;")
-            ps = cur.fetchone()[0]
-            size_mb = (pc * ps) / (1024 * 1024)
+            if resolved_size_mb is None:
+                cur.execute("PRAGMA page_count;")
+                pc = cur.fetchone()[0]
+                cur.execute("PRAGMA page_size;")
+                ps = cur.fetchone()[0]
+                db_size_mb = (pc * ps) / (1024 * 1024)
             conn.close()
         except Exception as e:
             print(f"[TELEGRAM] Error querying local SQLite: {e}")
@@ -1523,7 +1558,7 @@ def send_eod_telegram_alert(
         thor_1m=thor_1m,
         thor_3m=thor_3m,
         thor_6m=thor_6m,
-        size_mb=size_mb,
+        size_mb=db_size_mb,
         retention_stats=retention_stats,
         fetch_error_count=fetch_error_count,
         no_data_count=no_data_count,
@@ -1704,9 +1739,22 @@ def main():
     # 5.1 EOD Black-76 Full Greeks Calculation Pipeline
     from greeks_engine import run_eod_greeks_pipeline
     if turso_url and turso_token:
-        greeks_ok = run_eod_greeks_pipeline(pipeline_url=pipeline_url, auth_token=turso_token)
+        greeks_ok = run_eod_greeks_pipeline(
+            pipeline_url=pipeline_url,
+            auth_token=turso_token,
+            opt_series=opt_series,
+            fut_series=fut_series,
+            thor_rates=thor_rates,
+            skip_ddl=True,
+        )
     else:
-        greeks_ok = run_eod_greeks_pipeline(db_file=db_file)
+        greeks_ok = run_eod_greeks_pipeline(
+            db_file=db_file,
+            opt_series=opt_series,
+            fut_series=fut_series,
+            thor_rates=thor_rates,
+            skip_ddl=True,
+        )
     if not greeks_ok:
         raise RuntimeError("[GREEKS] EOD Greeks pipeline returned False.")
 
@@ -1720,18 +1768,26 @@ def main():
     print(f"4. Options Series   : {len(opt_series):>5} rows")
     print(f"5. BOT THOR Rates   : {len(thor_rates):>5} rows (trade_date: {thor_rates[0]['trade_date'] if thor_rates else 'N/A'})")
     print(f"Total Execution Time: {time.time() - start_time:.2f} seconds.")
-    # 6. Automated Tiered Intraday Retention & Storage Guard
+
+    # 6. Automated Tiered Intraday Retention & Storage Guard (1x/day on 06:15 ICT window or --force/--notify)
     retention_stats = None
-    if turso_url and turso_token:
-        pipeline_url = normalize_turso_url(turso_url)
-        retention_stats = run_tiered_retention_guard(pipeline_url=pipeline_url, auth_token=turso_token)
+    if should_run_retention_guard(now_bkk, force=args.force, notify=args.notify):
+        if turso_url and turso_token:
+            pipeline_url = normalize_turso_url(turso_url)
+            retention_stats = run_tiered_retention_guard(pipeline_url=pipeline_url, auth_token=turso_token)
+        else:
+            db_file = args.local_db or "eod_tfex.db"
+            retention_stats = run_tiered_retention_guard(db_file=db_file)
     else:
-        db_file = args.local_db or "eod_tfex.db"
-        retention_stats = run_tiered_retention_guard(db_file=db_file)
+        print(
+            f"[RETENTION] Skipped: Current time {now_bkk.strftime('%H:%M')} ICT is outside "
+            "the 05:30-07:30 ICT daily window (use --force or --notify to run)."
+        )
 
     # 7. Automated Telegram EOD Completion Alert
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    retention_size_mb = retention_stats.get("size_mb") if isinstance(retention_stats, dict) else None
     if bot_token and chat_id:
         if turso_url and turso_token:
             pipeline_url = normalize_turso_url(turso_url)
@@ -1743,7 +1799,8 @@ def main():
                 force_notify=args.notify,
                 fetch_error_count=fetch_error_count,
                 no_data_count=no_data_count,
-                retention_stats=retention_stats
+                retention_stats=retention_stats,
+                size_mb=retention_size_mb,
             )
         else:
             db_file = args.local_db or "eod_tfex.db"
@@ -1754,7 +1811,8 @@ def main():
                 force_notify=args.notify,
                 fetch_error_count=fetch_error_count,
                 no_data_count=no_data_count,
-                retention_stats=retention_stats
+                retention_stats=retention_stats,
+                size_mb=retention_size_mb,
             )
     else:
         print("[TELEGRAM] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID not configured. Skipping alert.")

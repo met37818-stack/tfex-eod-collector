@@ -334,17 +334,28 @@ def run_eod_greeks_pipeline(
     pipeline_url: Optional[str] = None,
     auth_token: Optional[str] = None,
     db_file: Optional[str] = None,
-    target_date: Optional[str] = None
+    target_date: Optional[str] = None,
+    opt_series: Optional[List[Dict[str, Any]]] = None,
+    fut_series: Optional[List[Dict[str, Any]]] = None,
+    thor_rates: Optional[List[Dict[str, Any]]] = None,
+    skip_ddl: bool = False,
 ) -> bool:
     """
     Main entry point for calculating and persisting EOD Options Greeks.
     Runs against Turso HTTP Pipeline or local SQLite.
+    When opt_series, fut_series, and thor_rates are provided, uses them directly
+    in memory instead of querying Turso/SQLite.
     """
     import sqlite3
     now_bkk = datetime.datetime.now(BKK_TZ)
     now_bkk_str = now_bkk.strftime("%Y-%m-%d %H:%M:%S")
 
     is_turso = bool(pipeline_url and auth_token)
+    use_in_memory = (
+        opt_series is not None
+        and fut_series is not None
+        and thor_rates is not None
+    )
     if is_turso:
         pipeline_url = normalize_turso_url(pipeline_url)
     print("=" * 70)
@@ -352,64 +363,125 @@ def run_eod_greeks_pipeline(
     print(f"Timestamp: {now_bkk_str} | Mode: {'Turso Cloud' if is_turso else 'Local SQLite'}")
     print("=" * 70)
 
-    # 1. Fetch available trade dates
-    dates_to_process = []
+    # 1. Ensure schema (unless caller already ran DDL) and fetch available trade dates
+    dates_to_process: List[str] = []
+    target_db = db_file or "eod_tfex.db"
+
     if is_turso:
-        execute_sql(pipeline_url, auth_token, CREATE_GREEKS_TABLE_SQL, timeout=15)
+        if not skip_ddl:
+            execute_sql(pipeline_url, auth_token, CREATE_GREEKS_TABLE_SQL, timeout=15)
 
         if target_date:
             dates_to_process = [target_date]
+        elif use_in_memory:
+            dates_to_process = sorted(
+                {str(r["trade_date"]) for r in opt_series if r.get("trade_date")},
+                reverse=True,
+            )[:5]
         else:
             sql_dt = "SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;"
             _, dt_rows = execute_sql(pipeline_url, auth_token, sql_dt, timeout=15)
             dates_to_process = [row[0] for row in dt_rows if row and row[0]]
     else:
-        target_db = db_file or "eod_tfex.db"
-        if not os.path.exists(target_db):
+        if not use_in_memory and not os.path.exists(target_db):
             print(f"[GREEKS] Database file not found: {target_db}")
             return False
-        with contextlib.closing(sqlite3.connect(target_db)) as conn:
-            cur = conn.cursor()
-            cur.execute(CREATE_GREEKS_TABLE_SQL)
-            conn.commit()
+        if not skip_ddl or not use_in_memory:
+            with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                cur = conn.cursor()
+                if not skip_ddl:
+                    cur.execute(CREATE_GREEKS_TABLE_SQL)
+                    conn.commit()
 
+                if target_date:
+                    dates_to_process = [target_date]
+                elif use_in_memory:
+                    dates_to_process = sorted(
+                        {str(r["trade_date"]) for r in opt_series if r.get("trade_date")},
+                        reverse=True,
+                    )[:5]
+                else:
+                    cur.execute("SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;")
+                    dates_to_process = [r[0] for r in cur.fetchall() if r[0]]
+        else:
             if target_date:
                 dates_to_process = [target_date]
             else:
-                cur.execute("SELECT DISTINCT trade_date FROM eod_options_series ORDER BY trade_date DESC LIMIT 5;")
-                dates_to_process = [r[0] for r in cur.fetchall() if r[0]]
+                dates_to_process = sorted(
+                    {str(r["trade_date"]) for r in opt_series if r.get("trade_date")},
+                    reverse=True,
+                )[:5]
 
     if not dates_to_process:
         print("[GREEKS] No trade dates found in eod_options_series.")
         return False
 
-    total_valid = 0
-    total_invalid = 0
+    # 2. Load data once (either from in-memory handoff or batched DB queries)
+    options_by_date: Dict[str, List[Dict[str, Any]]] = {d: [] for d in dates_to_process}
+    futures_by_date: Dict[str, Dict[str, float]] = {d: {} for d in dates_to_process}
+    thor_by_date: Dict[str, Dict[str, Optional[float]]] = {}
 
-    for t_date in dates_to_process:
-        print(f"\n[GREEKS] Processing Trade Date: {t_date}...")
+    if use_in_memory:
+        date_set = set(dates_to_process)
+        for r in opt_series:
+            d = r.get("trade_date")
+            if d in date_set:
+                options_by_date[d].append({
+                    "symbol": r["symbol"],
+                    "series": r["series"],
+                    "option_type": r["option_type"],
+                    "strike": float(r["strike"]) if r.get("strike") is not None else 0.0,
+                    "settlement_price": float(r["settlement_price"]) if r.get("settlement_price") is not None else None,
+                    "close": float(r["close"]) if r.get("close") is not None else None,
+                    "oi": int(r["oi"]) if r.get("oi") is not None else None,
+                })
+        for r in fut_series:
+            d = r.get("trade_date")
+            if d in date_set:
+                f_ser = r.get("series")
+                settle = float(r["settlement_price"]) if r.get("settlement_price") is not None else None
+                close_p = float(r["close"]) if r.get("close") is not None else None
+                ref_p = settle if settle and settle > 0 else close_p
+                if f_ser and ref_p:
+                    futures_by_date[d][f_ser] = ref_p
+                    if not f_ser.startswith("S50"):
+                        futures_by_date[d][f"S50{f_ser}"] = ref_p
 
-        # 2. Query Data for this date
-        options_rows = []
-        futures_dict = {}
-        thor_dict = {"overnight": None, "1m": None, "3m": None, "6m": None}
-
-        if is_turso:
+        valid_thor_rows = sorted(
+            [
+                r for r in thor_rates
+                if r.get("trade_date") and r.get("thor_rate") is not None and float(r["thor_rate"]) > 0
+            ],
+            key=lambda r: str(r["trade_date"]),
+            reverse=True,
+        )
+        for t_date in dates_to_process:
+            matched_thor = next((r for r in valid_thor_rows if str(r["trade_date"]) <= t_date), None)
+            if matched_thor:
+                thor_by_date[t_date] = {
+                    "overnight": float(matched_thor["thor_rate"]) if matched_thor.get("thor_rate") is not None else None,
+                    "1m": float(matched_thor["thor_1m_avg"]) if matched_thor.get("thor_1m_avg") is not None else None,
+                    "3m": float(matched_thor["thor_3m_avg"]) if matched_thor.get("thor_3m_avg") is not None else None,
+                    "6m": float(matched_thor["thor_6m_avg"]) if matched_thor.get("thor_6m_avg") is not None else None,
+                }
+            else:
+                thor_by_date[t_date] = {"overnight": None, "1m": None, "3m": None, "6m": None}
+    elif is_turso:
+        if len(dates_to_process) == 1:
+            t_only = dates_to_process[0]
             sql_opt = "SELECT symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date = ?;"
             sql_fut = "SELECT series, settlement_price, close FROM eod_futures_series WHERE trade_date = ?;"
             sql_thor = "SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 ORDER BY trade_date DESC LIMIT 1;"
-
             reqs = [
-                {"type": "execute", "stmt": {"sql": sql_opt, "args": [to_turso_arg(t_date)]}},
-                {"type": "execute", "stmt": {"sql": sql_fut, "args": [to_turso_arg(t_date)]}},
-                {"type": "execute", "stmt": {"sql": sql_thor, "args": [to_turso_arg(t_date)]}},
+                {"type": "execute", "stmt": {"sql": sql_opt, "args": [to_turso_arg(t_only)]}},
+                {"type": "execute", "stmt": {"sql": sql_fut, "args": [to_turso_arg(t_only)]}},
+                {"type": "execute", "stmt": {"sql": sql_thor, "args": [to_turso_arg(t_only)]}},
                 {"type": "close"}
             ]
             res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20)
-            # Parse options
             _, opt_raw = parse_result(res[0])
             for row in opt_raw:
-                options_rows.append({
+                options_by_date[t_only].append({
                     "symbol": row[0],
                     "series": row[1],
                     "option_type": row[2],
@@ -418,7 +490,6 @@ def run_eod_greeks_pipeline(
                     "close": float(row[5]) if row[5] is not None else None,
                     "oi": int(row[6]) if row[6] is not None else None,
                 })
-            # Parse futures
             _, fut_raw = parse_result(res[1])
             for row in fut_raw:
                 f_ser = row[0]
@@ -426,10 +497,10 @@ def run_eod_greeks_pipeline(
                 close_p = float(row[2]) if row[2] is not None else None
                 ref_p = settle if settle and settle > 0 else close_p
                 if f_ser and ref_p:
-                    futures_dict[f_ser] = ref_p
+                    futures_by_date[t_only][f_ser] = ref_p
                     if not f_ser.startswith("S50"):
-                        futures_dict[f"S50{f_ser}"] = ref_p
-            # Parse thor
+                        futures_by_date[t_only][f"S50{f_ser}"] = ref_p
+            thor_dict = {"overnight": None, "1m": None, "3m": None, "6m": None}
             _, thor_raw = parse_result(res[2])
             if thor_raw and thor_raw[0]:
                 r_thor = thor_raw[0]
@@ -437,30 +508,125 @@ def run_eod_greeks_pipeline(
                 thor_dict["1m"] = float(r_thor[1]) if len(r_thor) > 1 and r_thor[1] is not None else None
                 thor_dict["3m"] = float(r_thor[2]) if len(r_thor) > 2 and r_thor[2] is not None else None
                 thor_dict["6m"] = float(r_thor[3]) if len(r_thor) > 3 and r_thor[3] is not None else None
+            thor_by_date[t_only] = thor_dict
         else:
-            with contextlib.closing(sqlite3.connect(target_db)) as conn:
-                cur = conn.cursor()
-                cur.execute("SELECT symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date = ?;", (t_date,))
-                for row in cur.fetchall():
-                    options_rows.append({
-                        "symbol": row[0], "series": row[1], "option_type": row[2],
-                        "strike": float(row[3]), "settlement_price": row[4], "close": row[5], "oi": row[6]
+            placeholders = ", ".join("?" for _ in dates_to_process)
+            date_args = [to_turso_arg(d) for d in dates_to_process]
+            min_date = min(dates_to_process)
+            max_date = max(dates_to_process)
+            sql_opt = f"SELECT trade_date, symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date IN ({placeholders});"
+            sql_fut = f"SELECT trade_date, series, settlement_price, close FROM eod_futures_series WHERE trade_date IN ({placeholders});"
+            sql_thor = (
+                "SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg "
+                "FROM eod_thor_rates "
+                "WHERE trade_date >= COALESCE((SELECT MAX(trade_date) FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0), '') "
+                "AND trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 "
+                "ORDER BY trade_date DESC;"
+            )
+            reqs = [
+                {"type": "execute", "stmt": {"sql": sql_opt, "args": date_args}},
+                {"type": "execute", "stmt": {"sql": sql_fut, "args": date_args}},
+                {"type": "execute", "stmt": {"sql": sql_thor, "args": [to_turso_arg(min_date), to_turso_arg(max_date)]}},
+                {"type": "close"}
+            ]
+            res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20)
+            _, opt_raw = parse_result(res[0])
+            for row in opt_raw:
+                d = row[0]
+                if d in options_by_date:
+                    options_by_date[d].append({
+                        "symbol": row[1],
+                        "series": row[2],
+                        "option_type": row[3],
+                        "strike": float(row[4]) if row[4] is not None else 0.0,
+                        "settlement_price": float(row[5]) if row[5] is not None else None,
+                        "close": float(row[6]) if row[6] is not None else None,
+                        "oi": int(row[7]) if row[7] is not None else None,
                     })
-                cur.execute("SELECT series, settlement_price, close FROM eod_futures_series WHERE trade_date = ?;", (t_date,))
-                for row in cur.fetchall():
-                    f_ser = row[0]
-                    ref_p = row[1] if row[1] and row[1] > 0 else row[2]
+            _, fut_raw = parse_result(res[1])
+            for row in fut_raw:
+                d = row[0]
+                if d in futures_by_date:
+                    f_ser = row[1]
+                    settle = float(row[2]) if row[2] is not None else None
+                    close_p = float(row[3]) if row[3] is not None else None
+                    ref_p = settle if settle and settle > 0 else close_p
                     if f_ser and ref_p:
-                        futures_dict[f_ser] = ref_p
+                        futures_by_date[d][f_ser] = ref_p
                         if not f_ser.startswith("S50"):
-                            futures_dict[f"S50{f_ser}"] = ref_p
-                cur.execute("SELECT thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 ORDER BY trade_date DESC LIMIT 1;", (t_date,))
-                tr_row = cur.fetchone()
-                if tr_row:
-                    thor_dict["overnight"] = float(tr_row[0]) if len(tr_row) > 0 and tr_row[0] is not None else None
-                    thor_dict["1m"] = float(tr_row[1]) if len(tr_row) > 1 and tr_row[1] is not None else None
-                    thor_dict["3m"] = float(tr_row[2]) if len(tr_row) > 2 and tr_row[2] is not None else None
-                    thor_dict["6m"] = float(tr_row[3]) if len(tr_row) > 3 and tr_row[3] is not None else None
+                            futures_by_date[d][f"S50{f_ser}"] = ref_p
+            _, thor_raw = parse_result(res[2])
+            for t_date in dates_to_process:
+                matched = next((r for r in thor_raw if r and r[0] and str(r[0]) <= t_date), None)
+                if matched:
+                    thor_by_date[t_date] = {
+                        "overnight": float(matched[1]) if len(matched) > 1 and matched[1] is not None else None,
+                        "1m": float(matched[2]) if len(matched) > 2 and matched[2] is not None else None,
+                        "3m": float(matched[3]) if len(matched) > 3 and matched[3] is not None else None,
+                        "6m": float(matched[4]) if len(matched) > 4 and matched[4] is not None else None,
+                    }
+                else:
+                    thor_by_date[t_date] = {"overnight": None, "1m": None, "3m": None, "6m": None}
+    else:
+        with contextlib.closing(sqlite3.connect(target_db)) as conn:
+            cur = conn.cursor()
+            placeholders = ", ".join("?" for _ in dates_to_process)
+            cur.execute(
+                f"SELECT trade_date, symbol, series, option_type, strike, settlement_price, close, oi FROM eod_options_series WHERE trade_date IN ({placeholders});",
+                tuple(dates_to_process),
+            )
+            for row in cur.fetchall():
+                d = row[0]
+                if d in options_by_date:
+                    options_by_date[d].append({
+                        "symbol": row[1], "series": row[2], "option_type": row[3],
+                        "strike": float(row[4]), "settlement_price": row[5], "close": row[6], "oi": row[7]
+                    })
+            cur.execute(
+                f"SELECT trade_date, series, settlement_price, close FROM eod_futures_series WHERE trade_date IN ({placeholders});",
+                tuple(dates_to_process),
+            )
+            for row in cur.fetchall():
+                d = row[0]
+                if d in futures_by_date:
+                    f_ser = row[1]
+                    ref_p = row[2] if row[2] and row[2] > 0 else row[3]
+                    if f_ser and ref_p:
+                        futures_by_date[d][f_ser] = ref_p
+                        if not f_ser.startswith("S50"):
+                            futures_by_date[d][f"S50{f_ser}"] = ref_p
+            min_date = min(dates_to_process)
+            max_date = max(dates_to_process)
+            cur.execute(
+                "SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg "
+                "FROM eod_thor_rates "
+                "WHERE trade_date >= COALESCE((SELECT MAX(trade_date) FROM eod_thor_rates WHERE trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0), '') "
+                "AND trade_date <= ? AND thor_rate IS NOT NULL AND thor_rate > 0 "
+                "ORDER BY trade_date DESC;",
+                (min_date, max_date),
+            )
+            thor_rows = cur.fetchall()
+            for t_date in dates_to_process:
+                matched = next((r for r in thor_rows if r and r[0] and str(r[0]) <= t_date), None)
+                if matched:
+                    thor_by_date[t_date] = {
+                        "overnight": float(matched[1]) if len(matched) > 1 and matched[1] is not None else None,
+                        "1m": float(matched[2]) if len(matched) > 2 and matched[2] is not None else None,
+                        "3m": float(matched[3]) if len(matched) > 3 and matched[3] is not None else None,
+                        "6m": float(matched[4]) if len(matched) > 4 and matched[4] is not None else None,
+                    }
+                else:
+                    thor_by_date[t_date] = {"overnight": None, "1m": None, "3m": None, "6m": None}
+
+    total_valid = 0
+    total_invalid = 0
+
+    for t_date in dates_to_process:
+        print(f"\n[GREEKS] Processing Trade Date: {t_date}...")
+
+        options_rows = options_by_date.get(t_date, [])
+        futures_dict = futures_by_date.get(t_date, {})
+        thor_dict = thor_by_date.get(t_date, {"overnight": None, "1m": None, "3m": None, "6m": None})
 
         if not any(v is not None and v > 0 for v in thor_dict.values()):
             raise ValueError(f"No valid THOR rate found in eod_thor_rates for {t_date}")
