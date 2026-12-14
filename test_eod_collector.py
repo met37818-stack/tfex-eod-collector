@@ -1734,6 +1734,36 @@ class TestTursoReadOptimizations(unittest.TestCase):
         self.assertFalse(any("PRAGMA" in s for s in sqls1))
         self.assertIn("123.4 / 5120 MB", send_mock.call_args[0][2])
 
+    def test_ddl_composite_indexes_cover_lookback_queries(self):
+        import eod_collector as ec
+
+        conn = sqlite3.connect(":memory:")
+        for stmt in ec.DDL_STATEMENTS:
+            conn.execute(stmt)
+
+        plan_fut = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT trade_date, settlement_price "
+                "FROM eod_futures_series WHERE series = ? AND trade_date <= ? "
+                "ORDER BY trade_date DESC LIMIT 60;",
+                ("S50Z26", "2026-11-20"),
+            ).fetchall()
+        )
+        self.assertIn("idx_eod_futures_series_ser_date", plan_fut)
+        self.assertNotIn("TEMP B-TREE", plan_fut)
+
+        plan_inv = " ".join(
+            str(r) for r in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT trade_date, foreign_net "
+                "FROM eod_investor_types WHERE category = 'Equity Index Futures' AND trade_date <= ? "
+                "ORDER BY trade_date DESC LIMIT 60;",
+                ("2026-11-20",),
+            ).fetchall()
+        )
+        self.assertIn("idx_eod_investor_types_cat_date", plan_inv)
+        self.assertNotIn("TEMP B-TREE", plan_inv)
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

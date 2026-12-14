@@ -813,7 +813,9 @@ DDL_STATEMENTS = [
         updated_at_bkk TEXT,
         PRIMARY KEY (trade_date, symbol)
     );
-    """
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
 ]
 
 
