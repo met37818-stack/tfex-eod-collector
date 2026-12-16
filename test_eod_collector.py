@@ -155,9 +155,11 @@ class TestEODGreeksEngine(unittest.TestCase):
         self.assertEqual(get_series_expiry_date("H27", datetime.date(2026, 11, 20)), datetime.date(2027, 3, 30))
 
     def test_holiday_list_is_complete(self):
-        # Official weekday closures: 20 in 2026, 18 in 2027 (set.or.th calendar).
-        self.assertEqual(len([d for d in SET_HOLIDAYS if d.startswith("2026-")]), 20)
+        # Official weekday closures: 21 in 2026 (incl. special holiday 2026-12-16), 18 in 2027.
+        self.assertEqual(len([d for d in SET_HOLIDAYS if d.startswith("2026-")]), 21)
         self.assertEqual(len([d for d in SET_HOLIDAYS if d.startswith("2027-")]), 18)
+        self.assertIn("2026-12-16", SET_HOLIDAYS)
+        self.assertFalse(is_trading_day(datetime.date(2026, 12, 16)))
 
     def test_imf_wbg_closure_is_not_a_trading_day(self):
         # 2026-10-16 was a full closure: TFEX published no daily statistics that
