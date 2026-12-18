@@ -697,6 +697,249 @@ def fetch_thor_rates() -> list[dict]:
     print(f"[Section 5] Extracted {len(thor_records)} THOR interest rate records.")
     return thor_records
 
+
+# ==============================================================================
+# AUXILIARY DAILY COLLECTORS (NON-BLOCKING, QUOTA-BOUNDED, FROM 2026-12-18)
+# ==============================================================================
+
+AUX_DAILY_START_DATE = datetime.date(2026, 12, 18)
+BOT_FX_DAILY_URL = "https://www.bot.or.th/content/dam/bot/fipcs/documents/FTP/EXG_RATE_EN.CSV"
+SET_INVESTOR_TYPES_DAILY_URL = "https://www.set.or.th/api/set/market/SET/investor-type"
+
+
+def _parse_any_iso_date(val: Any) -> Optional[str]:
+    if not val:
+        return None
+    s = str(val).strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        try:
+            return datetime.date.fromisoformat(s[:10]).isoformat()
+        except ValueError:
+            return None
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(s[:11].strip(), fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return None
+
+
+def fetch_bot_fx_daily(
+    target_date: datetime.date,
+    session: Optional[requests.Session] = None,
+) -> Optional[dict]:
+    """Single-shot non-blocking fetcher for BOT USD/THB daily rate on target_date."""
+    target_iso = target_date.isoformat()
+    sess = session or requests.Session()
+    headers = {"User-Agent": BASE_HEADERS["User-Agent"]}
+    try:
+        resp = sess.get(BOT_FX_DAILY_URL, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            print(f"[FX] Warning: BOT FX returned HTTP {resp.status_code} (non-blocking, skipped).")
+            return None
+        lines = resp.content.decode("utf-8-sig", errors="replace").splitlines()
+    except Exception as e:
+        print(f"[FX] Warning: BOT FX fetch failed (non-blocking, skipped): {e}")
+        return None
+
+    now_iso = datetime.datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    for raw in lines:
+        parts = [p.strip().strip('"') for p in raw.split(",")]
+        if len(parts) < 4:
+            continue
+        if parts[0].upper() in ("USD", "US DOLLAR") or any(p.upper() == "USD" for p in parts[:3]):
+            row_date = _parse_any_iso_date(parts[0]) or _parse_any_iso_date(parts[1])
+            if row_date != target_iso:
+                continue
+            nums = [clean_float(p) for p in parts[2:]]
+            nums = [n for n in nums if n is not None]
+            if len(nums) >= 3:
+                return {
+                    "trade_date": target_iso,
+                    "currency": "USD",
+                    "bill_buy": nums[0],
+                    "transfer_buy": nums[1],
+                    "sell": nums[2],
+                    "source": "BOT_DAILY_CSV",
+                    "updated_at": now_iso,
+                }
+        else:
+            row_date = _parse_any_iso_date(parts[0])
+            if row_date == target_iso and len(parts) >= 5 and parts[1].upper() == "USD":
+                bill_buy = clean_float(parts[2])
+                transfer_buy = clean_float(parts[3])
+                sell = clean_float(parts[4])
+                if bill_buy is not None or transfer_buy is not None or sell is not None:
+                    return {
+                        "trade_date": target_iso,
+                        "currency": "USD",
+                        "bill_buy": bill_buy,
+                        "transfer_buy": transfer_buy,
+                        "sell": sell,
+                        "source": "BOT_DAILY_CSV",
+                        "updated_at": now_iso,
+                    }
+
+    print(f"[FX] Info: No BOT USD/THB row found for {target_iso} yet (non-blocking, skipped).")
+    return None
+
+
+def fetch_set_investor_types_daily(
+    target_date: datetime.date,
+    session: Optional[requests.Session] = None,
+) -> list[dict]:
+    """Single-shot non-blocking fetcher for SET market investor types on target_date."""
+    target_iso = target_date.isoformat()
+    sess = session or requests.Session()
+    headers = {
+        "User-Agent": BASE_HEADERS["User-Agent"],
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.set.or.th/en/market/statistics/investor-type",
+    }
+    try:
+        resp = sess.get(SET_INVESTOR_TYPES_DAILY_URL, headers=headers, timeout=10)
+        if resp.status_code != 200:
+            print(f"[SET-INV] Warning: SET investor types returned HTTP {resp.status_code} (non-blocking, skipped).")
+            return []
+        payload = resp.json()
+    except Exception as e:
+        print(f"[SET-INV] Warning: SET investor types fetch failed (non-blocking, skipped): {e}")
+        return []
+
+    raw_date = None
+    items = []
+    if isinstance(payload, dict):
+        raw_date = payload.get("date") or payload.get("tradeDate") or payload.get("asOfDate")
+        items = payload.get("investorTypes") or payload.get("data") or payload.get("items") or []
+    elif isinstance(payload, list):
+        items = payload
+    if not isinstance(items, list):
+        items = []
+
+    payload_iso = _parse_any_iso_date(raw_date)
+    if payload_iso and payload_iso != target_iso:
+        print(f"[SET-INV] Info: SET investor types date {payload_iso} != {target_iso} (non-blocking, skipped).")
+        return []
+
+    now_iso = datetime.datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    rows: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_iso = _parse_any_iso_date(item.get("date") or item.get("tradeDate")) or payload_iso
+        if item_iso != target_iso:
+            continue
+        inv_type = str(item.get("investorType") or item.get("name") or item.get("category") or "").strip()
+        if not inv_type:
+            continue
+        rows.append({
+            "trade_date": target_iso,
+            "investor_type": inv_type,
+            "buy_val": clean_float(item.get("buyValue") if "buyValue" in item else item.get("buy_val")),
+            "sell_val": clean_float(item.get("sellValue") if "sellValue" in item else item.get("sell_val")),
+            "net_val": clean_float(item.get("netValue") if "netValue" in item else item.get("net_val")),
+            "source": "SET_API",
+            "updated_at": now_iso,
+        })
+    if not rows:
+        print(f"[SET-INV] Info: No SET investor types rows for {target_iso} (non-blocking, skipped).")
+    return rows
+
+
+def build_auxiliary_upsert_statements(
+    fx_row: Optional[dict],
+    set_inv_rows: list[dict],
+) -> list[dict]:
+    """Build idempotent ON CONFLICT upsert statements for auxiliary daily tables."""
+    statements: list[dict] = []
+    if fx_row:
+        statements.append({
+            "sql": """
+            INSERT INTO eod_fx_daily (
+                trade_date, currency, bill_buy, transfer_buy, sell, source, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(trade_date) DO UPDATE SET
+                currency = excluded.currency,
+                bill_buy = excluded.bill_buy,
+                transfer_buy = excluded.transfer_buy,
+                sell = excluded.sell,
+                source = excluded.source,
+                updated_at = excluded.updated_at;
+            """,
+            "args": [
+                fx_row["trade_date"],
+                fx_row.get("currency", "USD"),
+                fx_row.get("bill_buy"),
+                fx_row.get("transfer_buy"),
+                fx_row.get("sell"),
+                fx_row.get("source", "BOT_DAILY"),
+                fx_row["updated_at"],
+            ],
+        })
+
+    sql_set_inv = """
+    INSERT INTO set_investor_types_daily (
+        trade_date, investor_type, buy_val, sell_val, net_val, source, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date, investor_type) DO UPDATE SET
+        buy_val = excluded.buy_val,
+        sell_val = excluded.sell_val,
+        net_val = excluded.net_val,
+        source = excluded.source,
+        updated_at = excluded.updated_at;
+    """
+    for r in set_inv_rows:
+        statements.append({
+            "sql": sql_set_inv,
+            "args": [
+                r["trade_date"],
+                r["investor_type"],
+                r.get("buy_val"),
+                r.get("sell_val"),
+                r.get("net_val"),
+                r.get("source", "SET_API"),
+                r["updated_at"],
+            ],
+        })
+    return statements
+
+
+def run_auxiliary_daily_collection(
+    target_date: datetime.date,
+    pipeline_url: Optional[str] = None,
+    auth_token: Optional[str] = None,
+    db_path: Optional[str] = None,
+    session: Optional[requests.Session] = None,
+) -> dict:
+    """Collect target_date FX and SET investor types non-blockingly from 2026-12-18 onward."""
+    if target_date < AUX_DAILY_START_DATE:
+        return {"fx_rows": 0, "set_inv_rows": 0, "skipped": "before_start_date"}
+
+    fx_row = fetch_bot_fx_daily(target_date, session=session)
+    set_inv_rows = fetch_set_investor_types_daily(target_date, session=session)
+    stmts = build_auxiliary_upsert_statements(fx_row, set_inv_rows)
+    if not stmts:
+        return {"fx_rows": 0, "set_inv_rows": 0, "skipped": "no_data"}
+
+    target_key = pipeline_url or db_path or "local"
+    ensure_auxiliary_ddl(
+        target_key=target_key,
+        pipeline_url=pipeline_url,
+        auth_token=auth_token,
+        db_path=db_path,
+    )
+    if pipeline_url and auth_token:
+        execute_turso_pipeline(pipeline_url, auth_token, stmts)
+    elif db_path:
+        execute_sqlite_local(db_path, stmts)
+
+    return {
+        "fx_rows": 1 if fx_row else 0,
+        "set_inv_rows": len(set_inv_rows),
+        "skipped": None,
+    }
+
+
 # ==============================================================================
 # DATABASE MANAGEMENT & TURSO HTTP PIPELINE / SQLITE
 # ==============================================================================
@@ -817,6 +1060,54 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
 ]
+
+AUXILIARY_DDL_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS eod_fx_daily (
+        trade_date TEXT NOT NULL PRIMARY KEY,
+        currency TEXT NOT NULL DEFAULT 'USD',
+        bill_buy REAL,
+        transfer_buy REAL,
+        sell REAL,
+        source TEXT,
+        updated_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS set_investor_types_daily (
+        trade_date TEXT NOT NULL,
+        investor_type TEXT NOT NULL,
+        buy_val REAL,
+        sell_val REAL,
+        net_val REAL,
+        source TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (trade_date, investor_type)
+    );
+    """,
+]
+
+_AUX_DDL_ENSURED_TARGETS: set[str] = set()
+
+
+def ensure_auxiliary_ddl(
+    target_key: str,
+    pipeline_url: Optional[str] = None,
+    auth_token: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> bool:
+    """Ensure eod_fx_daily and set_investor_types_daily exist at most once per process/target."""
+    if target_key in _AUX_DDL_ENSURED_TARGETS:
+        return False
+    stmts = [{"sql": ddl, "args": []} for ddl in AUXILIARY_DDL_STATEMENTS]
+    if pipeline_url and auth_token:
+        execute_turso_pipeline(pipeline_url, auth_token, stmts)
+    elif db_path:
+        execute_sqlite_local(db_path, stmts)
+    else:
+        raise ValueError("Either pipeline_url+auth_token or db_path must be provided.")
+    _AUX_DDL_ENSURED_TARGETS.add(target_key)
+    return True
 
 
 
@@ -1759,6 +2050,22 @@ def main():
         )
     if not greeks_ok:
         raise RuntimeError("[GREEKS] EOD Greeks pipeline returned False.")
+
+    # 5.2 Non-Blocking Auxiliary Daily Collectors (eod_fx_daily & set_investor_types_daily)
+    try:
+        if turso_url and turso_token:
+            aux_res = run_auxiliary_daily_collection(
+                target_date, pipeline_url=pipeline_url, auth_token=turso_token
+            )
+        else:
+            aux_res = run_auxiliary_daily_collection(target_date, db_path=db_file)
+        print(
+            f"[AUX] Daily FX={aux_res['fx_rows']} row(s), "
+            f"SET Investor Types={aux_res['set_inv_rows']} row(s)"
+            + (f" ({aux_res['skipped']})" if aux_res.get("skipped") else "")
+        )
+    except Exception as aux_err:
+        print(f"[AUX] Warning: non-blocking auxiliary collection skipped due to error: {aux_err}")
 
     # Summary Audit
     print("=" * 70)
