@@ -14,6 +14,10 @@ on:
         default: false
         required: false
 
+concurrency:
+  group: collect-tfex-eod
+  cancel-in-progress: false
+
 jobs:
   collect-eod:
     runs-on: ubuntu-latest

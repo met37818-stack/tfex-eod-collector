@@ -665,11 +665,41 @@ def run_eod_greeks_pipeline(
 
         # 3. Persist to Turso or SQLite
         sql_upsert = """
-        INSERT OR REPLACE INTO eod_options_greeks (
+        INSERT INTO eod_options_greeks (
             trade_date, symbol, series, option_type, strike, underlying_futures,
             dte, thor_rate, iv, delta, gamma, theta, vega, vanna, charm,
             open_interest, updated_at_bkk
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(trade_date, symbol) DO UPDATE SET
+            series = excluded.series,
+            option_type = excluded.option_type,
+            strike = excluded.strike,
+            underlying_futures = excluded.underlying_futures,
+            dte = excluded.dte,
+            thor_rate = excluded.thor_rate,
+            iv = excluded.iv,
+            delta = excluded.delta,
+            gamma = excluded.gamma,
+            theta = excluded.theta,
+            vega = excluded.vega,
+            vanna = excluded.vanna,
+            charm = excluded.charm,
+            open_interest = excluded.open_interest,
+            updated_at_bkk = excluded.updated_at_bkk
+        WHERE series IS NOT excluded.series
+           OR option_type IS NOT excluded.option_type
+           OR strike IS NOT excluded.strike
+           OR underlying_futures IS NOT excluded.underlying_futures
+           OR dte IS NOT excluded.dte
+           OR thor_rate IS NOT excluded.thor_rate
+           OR iv IS NOT excluded.iv
+           OR delta IS NOT excluded.delta
+           OR gamma IS NOT excluded.gamma
+           OR theta IS NOT excluded.theta
+           OR vega IS NOT excluded.vega
+           OR vanna IS NOT excluded.vanna
+           OR charm IS NOT excluded.charm
+           OR open_interest IS NOT excluded.open_interest;
         """
 
         if is_turso:

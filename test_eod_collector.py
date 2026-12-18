@@ -1461,7 +1461,7 @@ class TestTursoReadOptimizations(unittest.TestCase):
         for call in pipe_mock.call_args_list:
             reqs = call.kwargs["requests_list"]
             sqls = [r["stmt"]["sql"] for r in reqs if r["type"] == "execute"]
-            self.assertTrue(all("INSERT OR REPLACE INTO eod_options_greeks" in s for s in sqls))
+            self.assertTrue(all("INSERT INTO eod_options_greeks" in s and "ON CONFLICT(trade_date, symbol) DO UPDATE SET" in s for s in sqls))
 
     def test_in_memory_and_standalone_sqlite_produce_identical_greeks(self):
         import eod_collector as ec
@@ -1991,8 +1991,13 @@ class TestR1R2RetentionSafetyAndIndexes(unittest.TestCase):
         checks = [
             (
                 "idx_eod_options_series_date_ser",
-                "EXPLAIN QUERY PLAN SELECT symbol, strike FROM eod_options_series WHERE trade_date = ? AND series = ?;",
-                ("2026-11-20", "Z26"),
+                "EXPLAIN QUERY PLAN SELECT symbol, strike FROM eod_options_series WHERE trade_date = ? ORDER BY series;",
+                ("2026-11-20",),
+            ),
+            (
+                "idx_eod_options_series_ser_date",
+                "EXPLAIN QUERY PLAN SELECT trade_date, symbol FROM eod_options_series WHERE series = ? ORDER BY trade_date DESC;",
+                ("S50Z26",),
             ),
             (
                 "idx_eod_options_series_sym_date",
@@ -2001,8 +2006,13 @@ class TestR1R2RetentionSafetyAndIndexes(unittest.TestCase):
             ),
             (
                 "idx_eod_options_greeks_date_ser",
-                "EXPLAIN QUERY PLAN SELECT symbol, iv FROM eod_options_greeks WHERE trade_date = ? AND series = ?;",
-                ("2026-11-20", "Z26"),
+                "EXPLAIN QUERY PLAN SELECT symbol, iv FROM eod_options_greeks WHERE trade_date = ? ORDER BY series;",
+                ("2026-11-20",),
+            ),
+            (
+                "idx_eod_options_greeks_ser_date",
+                "EXPLAIN QUERY PLAN SELECT trade_date, iv FROM eod_options_greeks WHERE series = ? ORDER BY trade_date DESC;",
+                ("S50Z26",),
             ),
             (
                 "idx_eod_options_greeks_sym_date",
@@ -2020,6 +2030,160 @@ class TestR1R2RetentionSafetyAndIndexes(unittest.TestCase):
             self.assertIn(idx_name, plan)
             self.assertNotIn("TEMP B-TREE", plan)
         conn.close()
+
+    def test_guarded_on_conflict_upserts_skip_unchanged_rows_and_preserve_created_at(self):
+        import eod_collector as ec
+
+        inv = [{
+            "trade_date": "2026-11-20", "category": "SET50_FUT",
+            "inst_long": 100, "inst_short": 80, "inst_net": 20,
+            "foreign_long": 200, "foreign_short": 250, "foreign_net": -50,
+            "local_long": 300, "local_short": 270, "local_net": 30,
+            "total_volume": 600,
+        }]
+        mkt = [{
+            "trade_date": "2026-11-20", "market_id": "TFEX", "instrument_id": "SET50_OPT",
+            "open": None, "high": 910.0, "low": 890.0,
+            "settlement_price": 900.0, "chg": 5.0, "pct_chg": 0.56,
+            "volume": 1200, "oi": 5000,
+        }]
+        fut = [{
+            "trade_date": "2026-11-20", "series": "S50Z26",
+            "open": 895.0, "high": 905.0, "low": 892.0, "close": 901.0,
+            "settlement_price": 900.5, "chg": 4.5, "pct_chg": 0.50,
+            "volume": 10000, "oi": 250000,
+        }]
+        opt = [{
+            "trade_date": "2026-11-20", "symbol": "S50Z26C900", "series": "S50Z26",
+            "option_type": "C", "strike": 900.0,
+            "open": None, "high": 26.0, "low": 24.0, "close": 25.0,
+            "settlement_price": 25.0, "chg": 1.0, "pct_chg": 4.17,
+            "volume": 50, "oi": 1000,
+        }]
+        thor = [{
+            "trade_date": "2026-11-20", "thor_rate": 2.25,
+            "thor_1m_avg": 2.24, "thor_3m_avg": 2.23, "thor_6m_avg": None,
+        }]
+
+        conn = sqlite3.connect(":memory:")
+        stmts = ec.build_upsert_statements(inv, mkt, fut, opt, thor)
+        for s in stmts:
+            conn.execute(s["sql"], s["args"])
+        conn.commit()
+
+        # Stamp deterministic created_at on all 5 tables
+        sentinel = "2026-01-01 00:00:00"
+        tables = [
+            "eod_investor_types",
+            "eod_market_stats",
+            "eod_futures_series",
+            "eod_options_series",
+            "eod_thor_rates",
+        ]
+        for tbl in tables:
+            conn.execute(f"UPDATE {tbl} SET created_at = ?;", (sentinel,))
+        conn.commit()
+
+        # Re-running identical upserts must be a zero-write no-op
+        changes_before = conn.total_changes
+        for s in ec.build_upsert_statements(inv, mkt, fut, opt, thor):
+            if s["args"]:
+                conn.execute(s["sql"], s["args"])
+        conn.commit()
+        self.assertEqual(conn.total_changes - changes_before, 0)
+        for tbl in tables:
+            ts = conn.execute(f"SELECT created_at FROM {tbl};").fetchone()[0]
+            self.assertEqual(ts, sentinel)
+
+        # Changing one column per table (including NULL -> non-NULL) updates rows while preserving created_at
+        inv[0]["total_volume"] = 650
+        mkt[0]["open"] = 898.0
+        fut[0]["oi"] = 250100
+        opt[0]["open"] = 24.5
+        thor[0]["thor_6m_avg"] = 2.22
+
+        changes_before = conn.total_changes
+        for s in ec.build_upsert_statements(inv, mkt, fut, opt, thor):
+            if s["args"]:
+                conn.execute(s["sql"], s["args"])
+        conn.commit()
+        self.assertEqual(conn.total_changes - changes_before, 5)
+        for tbl in tables:
+            ts = conn.execute(f"SELECT created_at FROM {tbl};").fetchone()[0]
+            self.assertEqual(ts, sentinel)
+        self.assertEqual(conn.execute("SELECT total_volume FROM eod_investor_types;").fetchone()[0], 650)
+        self.assertAlmostEqual(conn.execute("SELECT open FROM eod_market_stats;").fetchone()[0], 898.0)
+        self.assertEqual(conn.execute("SELECT oi FROM eod_futures_series;").fetchone()[0], 250100)
+        self.assertAlmostEqual(conn.execute("SELECT open FROM eod_options_series;").fetchone()[0], 24.5)
+        self.assertAlmostEqual(conn.execute("SELECT thor_6m_avg FROM eod_thor_rates;").fetchone()[0], 2.22)
+        conn.close()
+
+    def test_greeks_guarded_upsert_skips_unchanged_rows(self):
+        import greeks_engine as ge
+
+        opt_series = [{
+            "trade_date": "2026-11-20", "symbol": "S50Z26C900", "series": "S50Z26",
+            "option_type": "C", "strike": 900.0, "open": None, "high": None, "low": None,
+            "close": 25.0, "settlement_price": 25.0, "chg": None, "pct_chg": None,
+            "volume": 10, "oi": 100,
+        }]
+        fut_series = [{
+            "trade_date": "2026-11-20", "series": "S50Z26",
+            "open": None, "high": None, "low": None, "close": 900.0,
+            "settlement_price": 900.0, "chg": None, "pct_chg": None, "volume": 100, "oi": 500,
+        }]
+        thor_rates = [{"trade_date": "2026-11-20", "thor_rate": 2.25}]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "greeks.db")
+            t1 = datetime.datetime(2026, 11, 20, 18, 0, 0)
+            t2 = datetime.datetime(2026, 11, 20, 19, 0, 0)
+            t3 = datetime.datetime(2026, 11, 20, 20, 0, 0)
+
+            with mock.patch.object(ge, "datetime") as mock_dt, contextlib.redirect_stdout(io.StringIO()):
+                mock_dt.datetime.now.return_value = t1
+                mock_dt.datetime.strptime = datetime.datetime.strptime
+                self.assertTrue(ge.run_eod_greeks_pipeline(
+                    db_file=db_path, opt_series=opt_series, fut_series=fut_series, thor_rates=thor_rates
+                ))
+
+            with sqlite3.connect(db_path) as conn:
+                ts1, oi1 = conn.execute(
+                    "SELECT updated_at_bkk, open_interest FROM eod_options_greeks WHERE symbol='S50Z26C900';"
+                ).fetchone()
+            self.assertEqual(ts1, "2026-11-20 18:00:00")
+            self.assertEqual(oi1, 100)
+
+            # Second run with identical values must NOT update updated_at_bkk
+            with mock.patch.object(ge, "datetime") as mock_dt, contextlib.redirect_stdout(io.StringIO()):
+                mock_dt.datetime.now.return_value = t2
+                mock_dt.datetime.strptime = datetime.datetime.strptime
+                self.assertTrue(ge.run_eod_greeks_pipeline(
+                    db_file=db_path, opt_series=opt_series, fut_series=fut_series, thor_rates=thor_rates
+                ))
+
+            with sqlite3.connect(db_path) as conn:
+                ts2, oi2 = conn.execute(
+                    "SELECT updated_at_bkk, open_interest FROM eod_options_greeks WHERE symbol='S50Z26C900';"
+                ).fetchone()
+            self.assertEqual(ts2, "2026-11-20 18:00:00")
+            self.assertEqual(oi2, 100)
+
+            # Third run with changed OI updates both open_interest and updated_at_bkk
+            opt_series[0]["oi"] = 125
+            with mock.patch.object(ge, "datetime") as mock_dt, contextlib.redirect_stdout(io.StringIO()):
+                mock_dt.datetime.now.return_value = t3
+                mock_dt.datetime.strptime = datetime.datetime.strptime
+                self.assertTrue(ge.run_eod_greeks_pipeline(
+                    db_file=db_path, opt_series=opt_series, fut_series=fut_series, thor_rates=thor_rates
+                ))
+
+            with sqlite3.connect(db_path) as conn:
+                ts3, oi3 = conn.execute(
+                    "SELECT updated_at_bkk, open_interest FROM eod_options_greeks WHERE symbol='S50Z26C900';"
+                ).fetchone()
+            self.assertEqual(ts3, "2026-11-20 20:00:00")
+            self.assertEqual(oi3, 125)
 
 
 if __name__ == "__main__":

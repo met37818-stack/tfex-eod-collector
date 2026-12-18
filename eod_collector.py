@@ -864,7 +864,12 @@ def build_auxiliary_upsert_statements(
                 transfer_buy = excluded.transfer_buy,
                 sell = excluded.sell,
                 source = excluded.source,
-                updated_at = excluded.updated_at;
+                updated_at = excluded.updated_at
+            WHERE currency IS NOT excluded.currency
+               OR bill_buy IS NOT excluded.bill_buy
+               OR transfer_buy IS NOT excluded.transfer_buy
+               OR sell IS NOT excluded.sell
+               OR source IS NOT excluded.source;
             """,
             "args": [
                 fx_row["trade_date"],
@@ -886,7 +891,11 @@ def build_auxiliary_upsert_statements(
         sell_val = excluded.sell_val,
         net_val = excluded.net_val,
         source = excluded.source,
-        updated_at = excluded.updated_at;
+        updated_at = excluded.updated_at
+    WHERE buy_val IS NOT excluded.buy_val
+       OR sell_val IS NOT excluded.sell_val
+       OR net_val IS NOT excluded.net_val
+       OR source IS NOT excluded.source;
     """
     for r in set_inv_rows:
         statements.append({
@@ -1060,8 +1069,10 @@ DDL_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_options_series_date_ser ON eod_options_series(trade_date, series);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_series_ser_date ON eod_options_series(series, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_options_series_sym_date ON eod_options_series(symbol, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_options_greeks_date_ser ON eod_options_greeks(trade_date, series);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_greeks_ser_date ON eod_options_greeks(series, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_options_greeks_sym_date ON eod_options_greeks(symbol, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_market_stats_inst_date ON eod_market_stats(instrument_id, trade_date);",
 ]
@@ -1171,7 +1182,7 @@ def build_upsert_statements(
     opt_series: list[dict],
     thor_rates: list[dict]
 ) -> list[dict]:
-    """Generate idempotent INSERT OR REPLACE statements for all collected records."""
+    """Generate idempotent ON CONFLICT upsert statements for all collected records."""
     statements = []
 
     # 1. DDL Statements
@@ -1180,11 +1191,32 @@ def build_upsert_statements(
 
     # 2. Section 1: Investor Types
     sql_inv = """
-    INSERT OR REPLACE INTO eod_investor_types (
+    INSERT INTO eod_investor_types (
         trade_date, category, inst_long, inst_short, inst_net,
         foreign_long, foreign_short, foreign_net,
         local_long, local_short, local_net, total_volume
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date, category) DO UPDATE SET
+        inst_long = excluded.inst_long,
+        inst_short = excluded.inst_short,
+        inst_net = excluded.inst_net,
+        foreign_long = excluded.foreign_long,
+        foreign_short = excluded.foreign_short,
+        foreign_net = excluded.foreign_net,
+        local_long = excluded.local_long,
+        local_short = excluded.local_short,
+        local_net = excluded.local_net,
+        total_volume = excluded.total_volume
+    WHERE inst_long IS NOT excluded.inst_long
+       OR inst_short IS NOT excluded.inst_short
+       OR inst_net IS NOT excluded.inst_net
+       OR foreign_long IS NOT excluded.foreign_long
+       OR foreign_short IS NOT excluded.foreign_short
+       OR foreign_net IS NOT excluded.foreign_net
+       OR local_long IS NOT excluded.local_long
+       OR local_short IS NOT excluded.local_short
+       OR local_net IS NOT excluded.local_net
+       OR total_volume IS NOT excluded.total_volume;
     """
     for r in inv_types:
         statements.append({
@@ -1200,10 +1232,27 @@ def build_upsert_statements(
 
     # 3. Section 2: Market Stats
     sql_mkt = """
-    INSERT OR REPLACE INTO eod_market_stats (
+    INSERT INTO eod_market_stats (
         trade_date, market_id, instrument_id, open, high, low,
         settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date, market_id, instrument_id) DO UPDATE SET
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        settlement_price = excluded.settlement_price,
+        chg = excluded.chg,
+        pct_chg = excluded.pct_chg,
+        volume = excluded.volume,
+        oi = excluded.oi
+    WHERE open IS NOT excluded.open
+       OR high IS NOT excluded.high
+       OR low IS NOT excluded.low
+       OR settlement_price IS NOT excluded.settlement_price
+       OR chg IS NOT excluded.chg
+       OR pct_chg IS NOT excluded.pct_chg
+       OR volume IS NOT excluded.volume
+       OR oi IS NOT excluded.oi;
     """
     for r in mkt_stats:
         statements.append({
@@ -1218,10 +1267,29 @@ def build_upsert_statements(
 
     # 4. Section 3: Futures Series
     sql_fut = """
-    INSERT OR REPLACE INTO eod_futures_series (
+    INSERT INTO eod_futures_series (
         trade_date, series, open, high, low, close,
         settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date, series) DO UPDATE SET
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        settlement_price = excluded.settlement_price,
+        chg = excluded.chg,
+        pct_chg = excluded.pct_chg,
+        volume = excluded.volume,
+        oi = excluded.oi
+    WHERE open IS NOT excluded.open
+       OR high IS NOT excluded.high
+       OR low IS NOT excluded.low
+       OR close IS NOT excluded.close
+       OR settlement_price IS NOT excluded.settlement_price
+       OR chg IS NOT excluded.chg
+       OR pct_chg IS NOT excluded.pct_chg
+       OR volume IS NOT excluded.volume
+       OR oi IS NOT excluded.oi;
     """
     for r in fut_series:
         statements.append({
@@ -1236,10 +1304,35 @@ def build_upsert_statements(
 
     # 5. Section 4: Options Series
     sql_opt = """
-    INSERT OR REPLACE INTO eod_options_series (
+    INSERT INTO eod_options_series (
         trade_date, symbol, series, option_type, strike, open, high, low, close,
         settlement_price, chg, pct_chg, volume, oi
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date, symbol) DO UPDATE SET
+        series = excluded.series,
+        option_type = excluded.option_type,
+        strike = excluded.strike,
+        open = excluded.open,
+        high = excluded.high,
+        low = excluded.low,
+        close = excluded.close,
+        settlement_price = excluded.settlement_price,
+        chg = excluded.chg,
+        pct_chg = excluded.pct_chg,
+        volume = excluded.volume,
+        oi = excluded.oi
+    WHERE series IS NOT excluded.series
+       OR option_type IS NOT excluded.option_type
+       OR strike IS NOT excluded.strike
+       OR open IS NOT excluded.open
+       OR high IS NOT excluded.high
+       OR low IS NOT excluded.low
+       OR close IS NOT excluded.close
+       OR settlement_price IS NOT excluded.settlement_price
+       OR chg IS NOT excluded.chg
+       OR pct_chg IS NOT excluded.pct_chg
+       OR volume IS NOT excluded.volume
+       OR oi IS NOT excluded.oi;
     """
     for r in opt_series:
         statements.append({
@@ -1254,9 +1347,18 @@ def build_upsert_statements(
 
     # 6. Section 5: THOR Rates
     sql_thor = """
-    INSERT OR REPLACE INTO eod_thor_rates (
+    INSERT INTO eod_thor_rates (
         trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg
-    ) VALUES (?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(trade_date) DO UPDATE SET
+        thor_rate = excluded.thor_rate,
+        thor_1m_avg = excluded.thor_1m_avg,
+        thor_3m_avg = excluded.thor_3m_avg,
+        thor_6m_avg = excluded.thor_6m_avg
+    WHERE thor_rate IS NOT excluded.thor_rate
+       OR thor_1m_avg IS NOT excluded.thor_1m_avg
+       OR thor_3m_avg IS NOT excluded.thor_3m_avg
+       OR thor_6m_avg IS NOT excluded.thor_6m_avg;
     """
     for r in thor_rates:
         statements.append({
@@ -1918,7 +2020,15 @@ def send_eod_telegram_alert(
 
     # 6. Record Notification in eod_telegram_log
     snippet = f"EOD {latest_date} completed (F:{fut_cnt}, O:{opt_cnt}, I:{inv_cnt})"
-    sql_log = "INSERT OR REPLACE INTO eod_telegram_log (trade_date, notified_at_bkk, message_snippet) VALUES (?, ?, ?);"
+    sql_log = """
+    INSERT INTO eod_telegram_log (trade_date, notified_at_bkk, message_snippet)
+    VALUES (?, ?, ?)
+    ON CONFLICT(trade_date) DO UPDATE SET
+        notified_at_bkk = excluded.notified_at_bkk,
+        message_snippet = excluded.message_snippet
+    WHERE notified_at_bkk IS NOT excluded.notified_at_bkk
+       OR message_snippet IS NOT excluded.message_snippet;
+    """
 
     if is_turso:
         log_stmt = [{
