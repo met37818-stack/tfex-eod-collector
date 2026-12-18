@@ -84,6 +84,68 @@ class TestDryRunAndIdempotentUpsert(unittest.TestCase):
             self.assertEqual(len(diff["unchanged_rows"]), 2)
             self.assertEqual(len(diff["rows_to_write"]), 0)
 
+    def test_turso_pipeline_list_and_dict_responses(self):
+        list_select_resp = [
+            {
+                "type": "ok",
+                "response": {
+                    "type": "execute",
+                    "result": {
+                        "cols": [
+                            {"name": "trade_date"},
+                            {"name": "currency"},
+                            {"name": "bill_buy"},
+                            {"name": "transfer_buy"},
+                            {"name": "sell"},
+                        ],
+                        "rows": [[
+                            {"type": "text", "value": "2026-12-17"},
+                            {"type": "text", "value": "USD"},
+                            {"type": "float", "value": 33.7856},
+                            {"type": "float", "value": 33.8643},
+                            {"type": "float", "value": 34.1814},
+                        ]],
+                    },
+                },
+            },
+            {"type": "ok", "response": {"type": "close"}},
+        ]
+        with mock.patch.object(bfx, "execute_pipeline", return_value=list_select_resp):
+            existing, rows_read = bfx.fetch_existing_fx_bounded(
+                "2026-12-01", "2026-12-17", pipeline_url="https://db/v2/pipeline", auth_token="tok"
+            )
+        self.assertEqual(rows_read, 1)
+        self.assertAlmostEqual(existing["2026-12-17"]["sell"], 34.1814)
+
+        with mock.patch.object(bfx, "execute_pipeline", return_value={"results": list_select_resp}):
+            existing_dict, rows_read_dict = bfx.fetch_existing_fx_bounded(
+                "2026-12-01", "2026-12-17", pipeline_url="https://db/v2/pipeline", auth_token="tok"
+            )
+        self.assertEqual(rows_read_dict, 1)
+        self.assertAlmostEqual(existing_dict["2026-12-17"]["bill_buy"], 33.7856)
+
+        list_upsert_resp = [
+            {"type": "ok", "response": {"type": "execute", "result": {"affected_row_count": 1}}},
+            {"type": "ok", "response": {"type": "close"}},
+        ]
+        row = {
+            "trade_date": "2026-12-17",
+            "currency": "USD",
+            "bill_buy": 33.7856,
+            "transfer_buy": 33.8643,
+            "sell": 34.1814,
+            "source": "BOT_CSV_BACKFILL",
+            "updated_at": "2026-12-18 10:00:00",
+        }
+        with (
+            mock.patch.object(bfx, "ensure_auxiliary_ddl"),
+            mock.patch.object(bfx, "execute_pipeline", return_value=list_upsert_resp),
+        ):
+            written = bfx.apply_fx_upsert(
+                [row], batch_size=50, pipeline_url="https://db/v2/pipeline", auth_token="tok"
+            )
+        self.assertEqual(written, 1)
+
 
 class TestPerProcessDdlGuardAndNonBlockingCollectors(unittest.TestCase):
     def test_per_process_ddl_guard_runs_once_per_target(self):

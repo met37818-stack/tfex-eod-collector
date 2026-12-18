@@ -140,6 +140,16 @@ def _rate_equal(a: Optional[float], b: Optional[float]) -> bool:
     return abs(float(a) - float(b)) <= 1e-9
 
 
+def _extract_pipeline_results(resp: Any) -> list[dict]:
+    """Normalize execute_pipeline return value (list in tfex_common, or dict envelope)."""
+    if isinstance(resp, list):
+        return resp
+    if isinstance(resp, dict):
+        results = resp.get("results", [])
+        return results if isinstance(results, list) else []
+    return []
+
+
 def fetch_existing_fx_bounded(
     min_date: str,
     max_date: str,
@@ -172,9 +182,9 @@ def fetch_existing_fx_bounded(
                 },
                 timeout=20,
             )
-            res = resp["results"][0]
-            if res.get("type") == "ok":
-                _, rows = parse_result(res)
+            results = _extract_pipeline_results(resp)
+            if results and isinstance(results[0], dict) and results[0].get("type") == "ok":
+                _, rows = parse_result(results[0])
                 for r in rows:
                     existing[r[0]] = {
                         "currency": r[1],
@@ -292,10 +302,14 @@ def apply_fx_upsert(
             ]
             reqs.append({"type": "close"})
             resp = execute_pipeline(pipeline_url, auth_token, payload={"requests": reqs}, timeout=30)
-            for res in resp.get("results", []):
-                if res.get("type") == "ok":
-                    affected = res.get("response", {}).get("result", {}).get("affected_row_count")
-                    written += int(affected) if affected is not None else 1
+            for res in _extract_pipeline_results(resp):
+                if not isinstance(res, dict) or res.get("type") != "ok":
+                    continue
+                response_obj = res.get("response") or {}
+                if response_obj.get("type") == "close" or "result" not in response_obj:
+                    continue
+                affected = (response_obj.get("result") or {}).get("affected_row_count")
+                written += int(affected) if affected is not None else 1
         elif db_path:
             conn = sqlite3.connect(db_path)
             try:
