@@ -864,8 +864,18 @@ class TestTursoBatchWriter(unittest.TestCase):
 
         stmts = self._stmts(250)
         calls = []
-        with _patch.object(ec, "execute_pipeline", side_effect=lambda url, tok, payload=None, timeout=None: calls.append(payload)):
+        retry_flags = []
+        with _patch.object(
+            ec,
+            "execute_pipeline",
+            side_effect=lambda url, tok, payload=None, timeout=None, retry_on_read_timeout=True: (
+                calls.append(payload),
+                retry_flags.append(retry_on_read_timeout),
+            ),
+        ):
             ec.execute_turso_pipeline("https://db/v2/pipeline", "tok", stmts, batch_size=100)
+
+        self.assertEqual(retry_flags, [False, False, False])
 
         self.assertEqual(len(calls), 3, "250 statements in batches of 100 -> 3 calls")
         sizes = [len(c["requests"]) for c in calls]
@@ -1842,6 +1852,174 @@ class TestHighPriorityP1Fixes(unittest.TestCase):
             )
             self.assertIsNone(recs_none[0]["thor_rate"])
             self.assertEqual(to_turso_arg(recs_none[0]["thor_rate"])["type"], "null")
+
+
+class TestR1R2RetentionSafetyAndIndexes(unittest.TestCase):
+    def test_chunked_turso_retention_deletes_limit_10000_and_no_retry_on_read_timeout(self):
+        import eod_collector as ec
+
+        seen_calls = []
+        # options: 10000 then 250; futures: 500; spot: 0; then PRAGMA page_count/page_size
+        responses = [
+            [{"type": "ok", "response": {"result": {"affected_row_count": 10000}}}],
+            [{"type": "ok", "response": {"result": {"affected_row_count": 250}}}],
+            [{"type": "ok", "response": {"result": {"affected_row_count": 500}}}],
+            [{"type": "ok", "response": {"result": {"affected_row_count": 0}}}],
+            [
+                {"type": "ok", "response": {"result": {"cols": [{"name": "page_count"}], "rows": [[{"type": "integer", "value": "1024"}]]}}},
+                {"type": "ok", "response": {"result": {"cols": [{"name": "page_size"}], "rows": [[{"type": "integer", "value": "4096"}]]}}},
+            ],
+        ]
+
+        def fake_pipeline(url, tok, requests_list=None, timeout=None, retry_on_read_timeout=True, **kwargs):
+            seen_calls.append((requests_list, retry_on_read_timeout))
+            return responses.pop(0)
+
+        with mock.patch.object(ec, "execute_pipeline", side_effect=fake_pipeline), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = ec.run_tiered_retention_guard(
+                pipeline_url="libsql://db.turso.io",
+                auth_token="tok",
+                ref_date=datetime.date(2026, 11, 19),
+            )
+
+        self.assertEqual(res["options_snapshots"], 10250)
+        self.assertEqual(res["futures_snapshots"], 500)
+        self.assertEqual(res["spot_snapshots"], 0)
+        self.assertEqual(res["cutoff_options"], "2026-11-05 00:00:00")
+        self.assertEqual(res["cutoff_futures_spot"], "2026-08-21 00:00:00")
+        self.assertAlmostEqual(res["size_mb"], 4.0)
+
+        # First 4 calls are mutating DELETEs -> must have retry_on_read_timeout=False and LIMIT 10000
+        self.assertEqual(len(seen_calls), 5)
+        for reqs, retry_flag in seen_calls[:4]:
+            self.assertFalse(retry_flag)
+            stmt = reqs[0]["stmt"]
+            self.assertIn("LIMIT ?", stmt["sql"])
+            self.assertEqual(stmt["args"][1], {"type": "integer", "value": "10000"})
+
+    def test_greeks_and_telegram_writes_disable_retry_on_read_timeout(self):
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        opt_res = {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in ["symbol", "series", "option_type", "strike", "settlement_price", "close", "oi"]],
+                    "rows": [[
+                        {"type": "text", "value": "S50Z26C900"},
+                        {"type": "text", "value": "Z26"},
+                        {"type": "text", "value": "C"},
+                        {"type": "float", "value": 900.0},
+                        {"type": "float", "value": 25.0},
+                        {"type": "float", "value": 25.0},
+                        {"type": "integer", "value": "100"},
+                    ]],
+                }
+            },
+        }
+        fut_res = {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in ["series", "settlement_price", "close"]],
+                    "rows": [[
+                        {"type": "text", "value": "S50Z26"},
+                        {"type": "float", "value": 920.0},
+                        {"type": "float", "value": 920.0},
+                    ]],
+                }
+            },
+        }
+        thor_res = {
+            "type": "ok",
+            "response": {
+                "result": {
+                    "cols": [{"name": c} for c in ["thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"]],
+                    "rows": [[{"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}]],
+                }
+            },
+        }
+        write_res = [{"type": "ok", "response": {"result": {"affected_row_count": 1}}}]
+
+        with mock.patch.object(ge, "execute_pipeline", side_effect=[[opt_res, fut_res, thor_res], write_res]) as ge_mock, \
+                contextlib.redirect_stdout(io.StringIO()):
+            ok = ge.run_eod_greeks_pipeline(
+                target_date="2026-11-19",
+                pipeline_url="https://db.turso.io/v2/pipeline",
+                auth_token="tok",
+                skip_ddl=True,
+            )
+        self.assertTrue(ok)
+        self.assertFalse(ge_mock.call_args_list[1].kwargs["retry_on_read_timeout"])
+
+        # Telegram log write
+        res1 = [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "m"}], "rows": [[{"type": "text", "value": "2026-11-19"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": c} for c in ["trade_date", "thor_rate", "thor_1m_avg", "thor_3m_avg", "thor_6m_avg"]], "rows": [[{"type": "text", "value": "2026-11-19"}, {"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}, {"type": "float", "value": 2.0}]]}}},
+        ]
+        res2 = [
+            {"type": "ok", "response": {"result": {"cols": [{"name": "notified_at_bkk"}], "rows": []}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "2"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "78"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "3"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "cnt"}], "rows": [[{"type": "integer", "value": "3"}]]}}},
+            {"type": "ok", "response": {"result": {"cols": [{"name": "total"}, {"name": "iv_cnt"}], "rows": [[{"type": "integer", "value": "78"}, {"type": "integer", "value": "45"}]]}}},
+        ]
+        with mock.patch.object(ec, "execute_pipeline", side_effect=[res1, res2, write_res]) as tg_mock, \
+                mock.patch.object(ec, "send_alert", return_value=True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sent = ec.send_eod_telegram_alert(
+                bot_token="123:abc",
+                chat_id="777",
+                pipeline_url="https://db.turso.io/v2/pipeline",
+                auth_token="tok",
+                force_notify=True,
+                size_mb=50.0,
+            )
+        self.assertTrue(sent)
+        self.assertFalse(tg_mock.call_args_list[2].kwargs["retry_on_read_timeout"])
+
+    def test_new_eod_indexes_cover_series_symbol_and_instrument_queries(self):
+        import eod_collector as ec
+
+        conn = sqlite3.connect(":memory:")
+        for stmt in ec.DDL_STATEMENTS:
+            conn.execute(stmt)
+
+        checks = [
+            (
+                "idx_eod_options_series_date_ser",
+                "EXPLAIN QUERY PLAN SELECT symbol, strike FROM eod_options_series WHERE trade_date = ? AND series = ?;",
+                ("2026-11-20", "Z26"),
+            ),
+            (
+                "idx_eod_options_series_sym_date",
+                "EXPLAIN QUERY PLAN SELECT trade_date, settlement_price FROM eod_options_series WHERE symbol = ? ORDER BY trade_date DESC;",
+                ("S50Z26C900",),
+            ),
+            (
+                "idx_eod_options_greeks_date_ser",
+                "EXPLAIN QUERY PLAN SELECT symbol, iv FROM eod_options_greeks WHERE trade_date = ? AND series = ?;",
+                ("2026-11-20", "Z26"),
+            ),
+            (
+                "idx_eod_options_greeks_sym_date",
+                "EXPLAIN QUERY PLAN SELECT trade_date, iv FROM eod_options_greeks WHERE symbol = ? ORDER BY trade_date DESC;",
+                ("S50Z26C900",),
+            ),
+            (
+                "idx_eod_market_stats_inst_date",
+                "EXPLAIN QUERY PLAN SELECT trade_date, oi FROM eod_market_stats WHERE instrument_id = ? ORDER BY trade_date DESC;",
+                ("SET50_OPT",),
+            ),
+        ]
+        for idx_name, sql, params in checks:
+            plan = " ".join(str(r) for r in conn.execute(sql, params).fetchall())
+            self.assertIn(idx_name, plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+        conn.close()
 
 
 if __name__ == "__main__":

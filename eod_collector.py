@@ -1059,6 +1059,11 @@ DDL_STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_eod_futures_series_ser_date ON eod_futures_series(series, trade_date);",
     "CREATE INDEX IF NOT EXISTS idx_eod_investor_types_cat_date ON eod_investor_types(category, trade_date);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_series_date_ser ON eod_options_series(trade_date, series);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_series_sym_date ON eod_options_series(symbol, trade_date);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_greeks_date_ser ON eod_options_greeks(trade_date, series);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_options_greeks_sym_date ON eod_options_greeks(symbol, trade_date);",
+    "CREATE INDEX IF NOT EXISTS idx_eod_market_stats_inst_date ON eod_market_stats(instrument_id, trade_date);",
 ]
 
 AUXILIARY_DDL_STATEMENTS = [
@@ -1136,7 +1141,13 @@ def execute_turso_pipeline(pipeline_url: str, auth_token: str, statements: list[
             for stmt in chunk
         ]
         requests_payload.append({"type": "close"})
-        execute_pipeline(pipeline_url, auth_token, payload={"requests": requests_payload}, timeout=30)
+        execute_pipeline(
+            pipeline_url,
+            auth_token,
+            payload={"requests": requests_payload},
+            timeout=30,
+            retry_on_read_timeout=False,
+        )
 
     print(f"[Turso Pipeline] Successfully executed all {total} statements.")
 
@@ -1382,28 +1393,56 @@ def run_tiered_retention_guard(
     print(f"[RETENTION] Tier 2 (futures/spot):      90 days (Cutoff: < {cutoff_futures_spot_str})")
     print(f"[RETENTION] Tier 3 (eod_* & daily_rv):   PERMANENT (Strictly untouched)")
 
+    retention_batch_size = 10000
+    retention_max_batches = 500
+
     if is_turso:
         pipeline_url = normalize_turso_url(pipeline_url)
-        del_reqs = [
-            {"type": "execute", "stmt": {"sql": "DELETE FROM options_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_options_str)]}},
-            {"type": "execute", "stmt": {"sql": "DELETE FROM futures_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_futures_spot_str)]}},
-            {"type": "execute", "stmt": {"sql": "DELETE FROM spot_snapshots WHERE captured_at_bkk < ?;", "args": [to_turso_arg(cutoff_futures_spot_str)]}},
-            {"type": "execute", "stmt": {"sql": "PRAGMA page_count;"}},
-            {"type": "execute", "stmt": {"sql": "PRAGMA page_size;"}},
-            {"type": "close"}
-        ]
         try:
-            results = execute_pipeline(pipeline_url, auth_token, requests_list=del_reqs, timeout=30)
-            for idx, key in enumerate(("options_snapshots", "futures_snapshots", "spot_snapshots")):
-                if idx >= len(results):
-                    raise RuntimeError(f"[RETENTION] Missing result for {key} DELETE")
-                affected = _pipeline_affected_rows(results[idx])
-                if affected is None:
-                    print(f"[RETENTION] ERROR: {key} DELETE did not report an affected row count")
-                deleted_counts[key] = affected
-            if len(results) >= 5:
-                _, pc_rows = parse_result(results[3])
-                _, ps_rows = parse_result(results[4])
+            for key, table, cutoff in (
+                ("options_snapshots", "options_snapshots", cutoff_options_str),
+                ("futures_snapshots", "futures_snapshots", cutoff_futures_spot_str),
+                ("spot_snapshots", "spot_snapshots", cutoff_futures_spot_str),
+            ):
+                table_deleted = 0
+                del_sql = (
+                    f"DELETE FROM {table} WHERE rowid IN ("
+                    f"SELECT rowid FROM {table} WHERE captured_at_bkk < ? LIMIT ?);"
+                )
+                del_args = [to_turso_arg(cutoff), to_turso_arg(retention_batch_size)]
+                for _ in range(retention_max_batches):
+                    del_reqs = [
+                        {"type": "execute", "stmt": {"sql": del_sql, "args": del_args}},
+                        {"type": "close"},
+                    ]
+                    results = execute_pipeline(
+                        pipeline_url,
+                        auth_token,
+                        requests_list=del_reqs,
+                        timeout=30,
+                        retry_on_read_timeout=False,
+                    )
+                    if not results:
+                        raise RuntimeError(f"[RETENTION] Missing result for {key} DELETE")
+                    affected = _pipeline_affected_rows(results[0])
+                    if affected is None:
+                        print(f"[RETENTION] ERROR: {key} DELETE did not report an affected row count")
+                        table_deleted = None
+                        break
+                    table_deleted += affected
+                    if affected < retention_batch_size:
+                        break
+                deleted_counts[key] = table_deleted
+
+            pragma_reqs = [
+                {"type": "execute", "stmt": {"sql": "PRAGMA page_count;"}},
+                {"type": "execute", "stmt": {"sql": "PRAGMA page_size;"}},
+                {"type": "close"},
+            ]
+            pragma_results = execute_pipeline(pipeline_url, auth_token, requests_list=pragma_reqs, timeout=20)
+            if len(pragma_results) >= 2:
+                _, pc_rows = parse_result(pragma_results[0])
+                _, ps_rows = parse_result(pragma_results[1])
                 if pc_rows and ps_rows and pc_rows[0][0] is not None and ps_rows[0][0] is not None:
                     pc = int(pc_rows[0][0])
                     ps = int(ps_rows[0][0])
@@ -1430,8 +1469,18 @@ def run_tiered_retention_guard(
                     if table not in existing_tables:
                         deleted_counts[key] = 0
                         continue
-                    cur.execute(f"DELETE FROM {table} WHERE captured_at_bkk < ?;", (cutoff,))
-                    deleted_counts[key] = cur.rowcount
+                    table_deleted = 0
+                    del_sql = (
+                        f"DELETE FROM {table} WHERE rowid IN ("
+                        f"SELECT rowid FROM {table} WHERE captured_at_bkk < ? LIMIT ?);"
+                    )
+                    for _ in range(retention_max_batches):
+                        cur.execute(del_sql, (cutoff, retention_batch_size))
+                        affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+                        table_deleted += affected
+                        if affected < retention_batch_size:
+                            break
+                    deleted_counts[key] = table_deleted
 
                 conn.commit()
                 try:
@@ -1884,7 +1933,13 @@ def send_eod_telegram_alert(
             }
         }, {"type": "close"}]
         try:
-            execute_pipeline(pipeline_url, auth_token, requests_list=log_stmt, timeout=15)
+            execute_pipeline(
+                pipeline_url,
+                auth_token,
+                requests_list=log_stmt,
+                timeout=15,
+                retry_on_read_timeout=False,
+            )
             print(f"[TELEGRAM] Recorded trade_date {latest_date} in eod_telegram_log.")
         except Exception as e:
             print(f"[TELEGRAM] Warning: Failed to record notification log in Turso: {e}")

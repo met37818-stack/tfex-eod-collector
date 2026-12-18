@@ -692,7 +692,13 @@ def run_eod_greeks_pipeline(
                     ]
                     chunk_reqs.append({"type": "execute", "stmt": {"sql": sql_upsert, "args": args}})
                 chunk_reqs.append({"type": "close"})
-                execute_pipeline(pipeline_url, auth_token, requests_list=chunk_reqs, timeout=25)
+                execute_pipeline(
+                    pipeline_url,
+                    auth_token,
+                    requests_list=chunk_reqs,
+                    timeout=25,
+                    retry_on_read_timeout=False,
+                )
             print(f"[GREEKS] Successfully persisted {len(greeks_recs)} records to Turso `eod_options_greeks`.")
         else:
             with contextlib.closing(sqlite3.connect(target_db)) as conn:
