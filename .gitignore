@@ -23,6 +23,16 @@ __pycache__/
 Thumbs.db
 desktop.ini
 
+# Virtual environments & test cache
+.venv/
+venv/
+.pytest_cache/
+
+# Keys & credentials
+*.pem
+*.key
+credentials*.json
+
 # IDE & Editor files
 .vscode/
 .idea/

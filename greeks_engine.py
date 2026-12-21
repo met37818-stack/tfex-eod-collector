@@ -13,15 +13,13 @@ Strict Fail-Loud / No Silent Defaults:
 """
 
 import os
-import sys
 import math
 import contextlib
 import argparse
 import datetime
-from datetime import date, time
 from typing import Dict, List, Tuple, Any, Optional
 
-from tfex_common.calendar import get_penultimate_business_day, get_series_expiry_date
+from tfex_common.calendar import get_series_expiry_date
 from tfex_common.constants import BKK_TZ
 from tfex_common.thor import select_dynamic_thor_rate, to_decimal_rate
 from tfex_common.turso import (
@@ -58,8 +56,14 @@ def black76_price(F: float, K: float, T: float, r: float, sigma: float, option_t
     sigma: Annualized volatility
     option_type: 'C' (Call) or 'P' (Put)
     """
+    if option_type not in ("C", "P"):
+        raise ValueError(f"Invalid option_type: {option_type!r} (expected 'C' or 'P')")
+    if not all(math.isfinite(v) for v in (F, K, T, r, sigma)):
+        raise ValueError("Non-finite input passed to black76_price")
+    if F <= 0.0 or K <= 0.0:
+        raise ValueError("F and K must be positive")
     if sigma <= 0.0 or T <= 0.0:
-        disc = math.exp(-r * T)
+        disc = math.exp(-r * max(0.0, T))
         return max(0.0, disc * ((F - K) if option_type == 'C' else (K - F)))
 
     d1 = (math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * math.sqrt(T))
@@ -76,7 +80,14 @@ def calculate_implied_vol(price: float, F: float, K: float, T: float, r: float, 
     Solves for Black-76 Implied Volatility via Brent's method / Bisection.
     Strict Validation: Returns None if price is <= intrinsic, <= 0, or unresolvable.
     """
-    if price is None or price <= 0.0 or T <= 0.0 or F <= 0.0 or K <= 0.0:
+    if option_type not in ("C", "P"):
+        return None
+    if price is None or not all(
+        v is not None and not isinstance(v, bool) and math.isfinite(v)
+        for v in (price, F, K, T, r)
+    ):
+        return None
+    if price <= 0.0 or T <= 0.0 or F <= 0.0 or K <= 0.0:
         return None
 
     disc = math.exp(-r * T)
@@ -96,14 +107,14 @@ def calculate_implied_vol(price: float, F: float, K: float, T: float, r: float, 
         mid = 0.5 * (low + high)
         p_mid = black76_price(F, K, T, r, mid, option_type)
         diff = p_mid - price
-        if abs(diff) < 1e-5:
-            return mid if mid <= MAX_IV else None
+        if (abs(diff) < 1e-7 and (high - low) < 1e-6) or (high - low) < 1e-8:
+            return mid if math.isfinite(mid) and mid <= MAX_IV else None
         if diff < 0.0:
             low = mid
         else:
             high = mid
     res = 0.5 * (low + high)
-    return res if (res is not None and res <= MAX_IV) else None
+    return res if (math.isfinite(res) and res <= MAX_IV) else None
 
 def calculate_black76_full_greeks(
     F: float,
@@ -122,6 +133,13 @@ def calculate_black76_full_greeks(
     - Vanna: dDelta / dSigma
     - Charm (per day): dDelta / dt (/ 365)
     """
+    if option_type not in ("C", "P"):
+        raise ValueError(f"Invalid option_type: {option_type!r} (expected 'C' or 'P')")
+    if not all(
+        v is not None and not isinstance(v, bool) and math.isfinite(v)
+        for v in (F, K, T, r, sigma)
+    ):
+        raise ValueError("Non-finite parameters for Greeks calculation")
     if sigma <= 0.0 or T <= 0.0 or F <= 0.0 or K <= 0.0:
         raise ValueError("Invalid parameters for Greeks calculation")
 
@@ -225,21 +243,39 @@ def compute_greeks_records_for_date(
         symbol = str(opt["symbol"])
         series = str(opt["series"])
         opt_type = str(opt["option_type"]).upper()
-        strike = float(opt["strike"])
+        strike_raw = opt.get("strike")
+        strike = (
+            float(strike_raw)
+            if strike_raw is not None and not isinstance(strike_raw, bool) and math.isfinite(float(strike_raw))
+            else None
+        )
         oi = opt.get("oi")
 
         # Resolve underlying futures symbol, e.g. S50Z26
         underlying = series if series.startswith("S50") else f"S50{series}"
         f_price = futures_dict.get(underlying)
 
-        if f_price is None or isinstance(f_price, bool) or not math.isfinite(f_price) or f_price <= 0:
-            # Underlying price missing -> fail loud by marking as invalid.
+        # Compute actual expiry & DTE before any early return so missing-futures rows keep real DTE.
+        expiry_date = get_series_expiry_date(series, trade_date_obj)
+        raw_dte = (expiry_date - trade_date_obj).days
+        dte = max(0, raw_dte)
+
+        if (
+            strike is None
+            or opt_type not in ("C", "P")
+            or raw_dte < 0
+            or f_price is None
+            or isinstance(f_price, bool)
+            or not math.isfinite(f_price)
+            or f_price <= 0
+        ):
+            # Missing/invalid inputs, expired contract, or missing futures -> fail loud with NULL Greeks.
             # Resolve thor_rate to a float or None so a dict is never coerced to
             # TEXT when inserted into the REAL column eod_options_greeks.thor_rate.
             thor_val: Optional[float] = None
             if isinstance(thor_rate, dict):
                 try:
-                    resolved_thor, _ = select_dynamic_thor_rate(thor_rate, 0)
+                    resolved_thor, _ = select_dynamic_thor_rate(thor_rate, dte)
                     thor_val = round(resolved_thor, 6)
                 except ValueError:
                     thor_val = None
@@ -250,16 +286,13 @@ def compute_greeks_records_for_date(
             greeks_records.append({
                 "trade_date": trade_date, "symbol": symbol, "series": series,
                 "option_type": opt_type, "strike": strike, "underlying_futures": underlying,
-                "dte": 0, "thor_rate": thor_val, "iv": None, "delta": None,
+                "dte": dte, "thor_rate": thor_val, "iv": None, "delta": None,
                 "gamma": None, "theta": None, "vega": None, "vanna": None,
                 "charm": None, "open_interest": oi, "updated_at_bkk": now_bkk_str
             })
             invalid_count += 1
             continue
 
-        # Expiry & DTE
-        expiry_date = get_series_expiry_date(series, trade_date_obj)
-        dte = max(0, (expiry_date - trade_date_obj).days)
         # Floor T at half a day so an expiry-day row (dte=0) does not divide by
         # zero. Consequence: greeks for dte=0 describe a 12-hour option, not an
         # expiring one — treat those rows as indicative only.
@@ -441,11 +474,13 @@ def run_eod_greeks_pipeline(
         for r in opt_series:
             d = r.get("trade_date")
             if d in date_set:
+                if r.get("strike") is None:
+                    continue
                 options_by_date[d].append({
                     "symbol": r["symbol"],
                     "series": r["series"],
                     "option_type": r["option_type"],
-                    "strike": float(r["strike"]) if r.get("strike") is not None else 0.0,
+                    "strike": float(r["strike"]),
                     "settlement_price": float(r["settlement_price"]) if r.get("settlement_price") is not None else None,
                     "close": float(r["close"]) if r.get("close") is not None else None,
                     "oi": int(r["oi"]) if r.get("oi") is not None else None,
@@ -496,11 +531,13 @@ def run_eod_greeks_pipeline(
             res = execute_pipeline(pipeline_url, auth_token, requests_list=reqs, timeout=20)
             _, opt_raw = parse_result(res[0])
             for row in opt_raw:
+                if row[3] is None:
+                    continue
                 options_by_date[t_only].append({
                     "symbol": row[0],
                     "series": row[1],
                     "option_type": row[2],
-                    "strike": float(row[3]) if row[3] is not None else 0.0,
+                    "strike": float(row[3]),
                     "settlement_price": float(row[4]) if row[4] is not None else None,
                     "close": float(row[5]) if row[5] is not None else None,
                     "oi": int(row[6]) if row[6] is not None else None,
@@ -548,12 +585,12 @@ def run_eod_greeks_pipeline(
             _, opt_raw = parse_result(res[0])
             for row in opt_raw:
                 d = row[0]
-                if d in options_by_date:
+                if d in options_by_date and row[4] is not None:
                     options_by_date[d].append({
                         "symbol": row[1],
                         "series": row[2],
                         "option_type": row[3],
-                        "strike": float(row[4]) if row[4] is not None else 0.0,
+                        "strike": float(row[4]),
                         "settlement_price": float(row[5]) if row[5] is not None else None,
                         "close": float(row[6]) if row[6] is not None else None,
                         "oi": int(row[7]) if row[7] is not None else None,
@@ -753,18 +790,26 @@ def run_eod_greeks_pipeline(
 # ==============================================================================
 
 if __name__ == "__main__":
+    import sys
+    from eod_collector import load_dotenv
+
     parser = argparse.ArgumentParser(description="TFEX EOD Options Black-76 Full Greeks Engine")
     parser.add_argument("--date", type=str, default=None, help="Target trade date (YYYY-MM-DD)")
     parser.add_argument("--local-db", type=str, default=None, help="Path to local SQLite db")
     args = parser.parse_args()
 
-    turso_url = os.environ.get("TURSO_DATABASE_URL")
-    turso_token = os.environ.get("TURSO_AUTH_TOKEN")
+    load_dotenv()
+    turso_url = (os.environ.get("TURSO_DATABASE_URL") or "").strip() or None
+    turso_token = (os.environ.get("TURSO_AUTH_TOKEN") or "").strip() or None
+    if bool(turso_url) != bool(turso_token):
+        print("[GREEKS] ERROR: Both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set together.")
+        sys.exit(1)
     pipe_url = normalize_turso_url(turso_url) if turso_url else None
 
-    run_eod_greeks_pipeline(
+    ok = run_eod_greeks_pipeline(
         pipeline_url=pipe_url,
         auth_token=turso_token,
         db_file=args.local_db,
         target_date=args.date
     )
+    sys.exit(0 if ok else 1)

@@ -1276,7 +1276,6 @@ class TestLowPriorityFixes(unittest.TestCase):
                     c.execute("SELECT 1")
 
     def test_nan_inf_and_excel_validation(self):
-        import math
         import tempfile
         import openpyxl
         import greeks_engine as ge
@@ -1640,9 +1639,9 @@ class TestTursoReadOptimizations(unittest.TestCase):
         import eod_collector as ec
 
         bkk_tz = ec.BKK_TZ
-        t_2100 = datetime.datetime(2026, 11, 20, 21, 0, tzinfo=bkk_tz)
-        t_0100 = datetime.datetime(2026, 11, 21, 1, 0, tzinfo=bkk_tz)
-        t_0615 = datetime.datetime(2026, 11, 21, 6, 15, tzinfo=bkk_tz)
+        t_2100 = bkk_tz.localize(datetime.datetime(2026, 11, 20, 21, 0))
+        t_0100 = bkk_tz.localize(datetime.datetime(2026, 11, 21, 1, 0))
+        t_0615 = bkk_tz.localize(datetime.datetime(2026, 11, 21, 6, 15))
 
         self.assertFalse(ec.should_run_retention_guard(t_2100))
         self.assertFalse(ec.should_run_retention_guard(t_0100))
@@ -1651,10 +1650,10 @@ class TestTursoReadOptimizations(unittest.TestCase):
         self.assertTrue(ec.should_run_retention_guard(t_0100, notify=True))
 
         # Exact boundary checks matching Telegram 05:30-07:30 ICT inclusive window
-        self.assertFalse(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 5, 29, 59, tzinfo=bkk_tz)))
-        self.assertTrue(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 5, 30, 0, tzinfo=bkk_tz)))
-        self.assertTrue(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 7, 30, 0, tzinfo=bkk_tz)))
-        self.assertFalse(ec.should_run_retention_guard(datetime.datetime(2026, 11, 21, 7, 30, 1, tzinfo=bkk_tz)))
+        self.assertFalse(ec.should_run_retention_guard(bkk_tz.localize(datetime.datetime(2026, 11, 21, 5, 29, 59))))
+        self.assertTrue(ec.should_run_retention_guard(bkk_tz.localize(datetime.datetime(2026, 11, 21, 5, 30, 0))))
+        self.assertTrue(ec.should_run_retention_guard(bkk_tz.localize(datetime.datetime(2026, 11, 21, 7, 30, 0))))
+        self.assertFalse(ec.should_run_retention_guard(bkk_tz.localize(datetime.datetime(2026, 11, 21, 7, 30, 1))))
 
         # UTC-aware datetimes are normalized to BKK_TZ (UTC+7)
         utc_tz = datetime.timezone.utc
@@ -1697,7 +1696,7 @@ class TestTursoReadOptimizations(unittest.TestCase):
             return ret_mock, tg_mock, greeks_mock
 
         # 21:00 ICT -> retention skipped, Greeks still gets in-memory handoff + skip_ddl=True
-        ret_21, tg_21, greeks_21 = run_main_at(datetime.datetime(2026, 11, 20, 21, 0, tzinfo=ec.BKK_TZ))
+        ret_21, tg_21, greeks_21 = run_main_at(ec.BKK_TZ.localize(datetime.datetime(2026, 11, 20, 21, 0)))
         ret_21.assert_not_called()
         self.assertIsNone(tg_21.call_args.kwargs["retention_stats"])
         self.assertIsNone(tg_21.call_args.kwargs["size_mb"])
@@ -1705,7 +1704,7 @@ class TestTursoReadOptimizations(unittest.TestCase):
         self.assertIsNotNone(greeks_21.call_args.kwargs["opt_series"])
 
         # 06:15 ICT -> retention runs once and size_mb is passed to Telegram alert
-        ret_06, tg_06, _ = run_main_at(datetime.datetime(2026, 11, 21, 6, 15, tzinfo=ec.BKK_TZ))
+        ret_06, tg_06, _ = run_main_at(ec.BKK_TZ.localize(datetime.datetime(2026, 11, 21, 6, 15)))
         ret_06.assert_called_once()
         self.assertEqual(tg_06.call_args.kwargs["size_mb"], 42.5)
 
@@ -1826,8 +1825,9 @@ class TestHighPriorityP1Fixes(unittest.TestCase):
         )
         self.assertEqual(val_cnt, 0)
         self.assertEqual(inv_cnt, 1)
+        self.assertEqual(recs[0]["dte"], 40)
         self.assertIsInstance(recs[0]["thor_rate"], float)
-        self.assertAlmostEqual(recs[0]["thor_rate"], 0.021)
+        self.assertAlmostEqual(recs[0]["thor_rate"], 0.022)
         self.assertEqual(to_turso_arg(recs[0]["thor_rate"])["type"], "float")
 
         # Case 2: thor_rate is scalar percent -> converted to decimal float
@@ -2184,6 +2184,171 @@ class TestR1R2RetentionSafetyAndIndexes(unittest.TestCase):
                 ).fetchone()
             self.assertEqual(ts3, "2026-11-20 20:00:00")
             self.assertEqual(oi3, 125)
+
+
+class TestSecurityAndAuditHardening(unittest.TestCase):
+    def test_clean_int_and_float_reject_non_finite_and_bool(self):
+        import eod_collector as ec
+
+        for bad in ("inf", "-inf", "nan", float("inf"), float("nan"), True, False):
+            self.assertEqual(ec.clean_int(bad), 0)
+            self.assertIsNone(ec.clean_float(bad))
+
+    def test_calculate_implied_vol_rejects_nan_and_invalid_type(self):
+        import greeks_engine as ge
+
+        self.assertIsNone(ge.calculate_implied_vol(float("nan"), 900.0, 900.0, 0.1, 0.02, "C"))
+        self.assertIsNone(ge.calculate_implied_vol(15.0, 900.0, 900.0, 0.1, 0.02, "X"))
+
+    def test_expired_option_records_null_greeks_and_increments_invalid(self):
+        import greeks_engine as ge
+
+        rows = [{
+            "symbol": "S50Z26C900",
+            "series": "Z26",
+            "option_type": "C",
+            "strike": 900.0,
+            "settlement_price": 15.0,
+            "oi": 50,
+        }]
+        # S50Z26 expires 2026-12-29; 2026-12-30 has raw_dte == -1
+        recs, valid_cnt, invalid_cnt = ge.compute_greeks_records_for_date(
+            trade_date="2026-12-30",
+            options_rows=rows,
+            futures_dict={"S50Z26": 900.0},
+            thor_rate=2.0,
+            now_bkk_str="2026-12-30 18:00:00",
+        )
+        self.assertEqual(valid_cnt, 0)
+        self.assertEqual(invalid_cnt, 1)
+        self.assertEqual(recs[0]["dte"], 0)
+        self.assertIsNone(recs[0]["iv"])
+
+    def test_fetch_bot_fx_daily_uses_csv_reader_and_keeps_column_alignment(self):
+        import eod_collector as ec
+
+        csv_body = (
+            '"Date","Currency","Bill Buy","Transfer Buy","Sell"\n'
+            '"18 Dec 2026","USD","-",33.10,33.50\n'
+        ).encode("utf-8-sig")
+        fake_resp = mock.MagicMock(status_code=200, content=csv_body)
+        fake_sess = mock.MagicMock()
+        fake_sess.get.return_value = fake_resp
+        row = ec.fetch_bot_fx_daily(datetime.date(2026, 12, 18), session=fake_sess)
+        self.assertIsNotNone(row)
+        self.assertIsNone(row["bill_buy"])
+        self.assertAlmostEqual(row["transfer_buy"], 33.10)
+        self.assertAlmostEqual(row["sell"], 33.50)
+
+    def test_fetch_options_series_handles_null_data_payload(self):
+        import eod_collector as ec
+
+        html_page = "<html><body>S50Z26C900</body></html>"
+        fake_page = mock.MagicMock(status_code=200, text=html_page)
+        fake_page.raise_for_status.return_value = None
+        fake_opt = mock.MagicMock(status_code=200)
+        fake_opt.json.return_value = {"data": None}
+        fake_sess = mock.MagicMock()
+        fake_sess.cookies = ec.requests.cookies.RequestsCookieJar()
+
+        with mock.patch.object(ec, "get_with_retry", side_effect=[fake_page, fake_opt]), \
+                mock.patch.object(ec, "_worker_session", return_value=fake_sess), \
+                contextlib.redirect_stdout(io.StringIO()):
+            recs, errs, no_data, disc = ec.fetch_options_series(fake_sess, ["S50Z26"])
+        self.assertEqual((recs, errs, no_data, disc), ([], 0, 1, 1))
+
+    def test_fetch_thor_rates_refuses_off_host_form_action(self):
+        import eod_collector as ec
+
+        evil_html = """
+        <html><body>
+        <form action="https://evil.example/steal">
+          <input id="__VIEWSTATE" value="vs" />
+          <input id="__VIEWSTATEGENERATOR" value="vsg" />
+          <input id="__EVENTVALIDATION" value="ev" />
+        </form>
+        <table>
+          <tr><th>A</th><th>B</th><th>20 Nov 2026</th></tr>
+          <tr><td>ON</td><td>%</td><td>1.25</td></tr>
+          <tr><td>x</td><td>x</td><td>x</td></tr>
+          <tr><td>1M</td><td>%</td><td>1.26</td></tr>
+          <tr><td>3M</td><td>%</td><td>1.27</td></tr>
+          <tr><td>6M</td><td>%</td><td>1.28</td></tr>
+        </table>
+        </body></html>
+        """
+        resp = mock.MagicMock(status_code=200, text=evil_html, url="https://app.bot.or.th/THOR/en/Home/GetTHORHistoricalLink")
+        resp.raise_for_status.return_value = None
+        fake_sess = mock.MagicMock()
+        with mock.patch.object(ec.requests, "Session", return_value=fake_sess), \
+                mock.patch.object(ec, "get_with_retry", return_value=resp), \
+                contextlib.redirect_stdout(io.StringIO()):
+            recs = ec.fetch_thor_rates()
+        fake_sess.post.assert_not_called()
+        fake_sess.close.assert_called_once()
+        self.assertEqual(len(recs), 1)
+
+    def test_main_options_empty_exits_4_before_date_guard_and_allow_stale_skips_greeks(self):
+        import sys
+        import eod_collector as ec
+        import greeks_engine as ge
+
+        def run_main(argv, opt_rows):
+            greeks_mock = mock.MagicMock(return_value=True)
+            with mock.patch.dict(os.environ, {}, clear=True), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(ec, "load_dotenv"), \
+                    mock.patch.object(ec, "resolve_target_trade_date", return_value=(datetime.date(2026, 11, 20), False, "trading day")), \
+                    mock.patch.object(ec, "get_active_quarterly_series", return_value=["S50Z26"]), \
+                    mock.patch.object(ec, "init_tfex_session", return_value=mock.MagicMock()), \
+                    mock.patch.object(ec, "fetch_investor_types", return_value=[]), \
+                    mock.patch.object(ec, "fetch_market_stats", return_value=[]), \
+                    mock.patch.object(ec, "fetch_futures_series", return_value=[{"trade_date": "2026-11-19", "series": "S50Z26"}]), \
+                    mock.patch.object(ec, "fetch_options_series", return_value=(opt_rows, 0, 0, 0)), \
+                    mock.patch.object(ec, "fetch_thor_rates", return_value=[{"trade_date": "2026-11-20"}]), \
+                    mock.patch.object(ec, "build_upsert_statements", return_value=[]), \
+                    mock.patch.object(ec, "execute_sqlite_local"), \
+                    mock.patch.object(ec, "run_auxiliary_daily_collection", return_value={"fx_rows": 0, "set_inv_rows": 0, "skipped": None}), \
+                    mock.patch.object(ec, "should_run_retention_guard", return_value=False), \
+                    mock.patch.object(ge, "run_eod_greeks_pipeline", greeks_mock), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    ec.main()
+                    return 0, greeks_mock
+                except SystemExit as exc:
+                    return exc.code, greeks_mock
+
+        code, greeks_mock = run_main(["eod_collector.py", "--local-db", "unused.db"], [])
+        self.assertEqual(code, 4)
+        greeks_mock.assert_not_called()
+
+        code2, greeks_mock2 = run_main(["eod_collector.py", "--local-db", "unused.db", "--allow-stale"], [])
+        self.assertEqual(code2, 0)
+        greeks_mock2.assert_not_called()
+
+    def test_turso_retention_skips_missing_intraday_table(self):
+        import eod_collector as ec
+
+        responses = [
+            RuntimeError("SQLite error: no such table: options_snapshots"),
+            [{"type": "ok", "response": {"result": {"affected_row_count": 3}}}],
+            [{"type": "ok", "response": {"result": {"affected_row_count": 0}}}],
+            [
+                {"type": "ok", "response": {"result": {"cols": [{"name": "page_count"}], "rows": [[{"type": "integer", "value": "10"}]]}}},
+                {"type": "ok", "response": {"result": {"cols": [{"name": "page_size"}], "rows": [[{"type": "integer", "value": "4096"}]]}}},
+            ],
+        ]
+
+        with mock.patch.object(ec, "execute_pipeline", side_effect=responses), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = ec.run_tiered_retention_guard(
+                pipeline_url="libsql://db.turso.io",
+                auth_token="tok",
+                ref_date=datetime.date(2026, 11, 19),
+            )
+        self.assertEqual(res["options_snapshots"], 0)
+        self.assertEqual(res["futures_snapshots"], 3)
+        self.assertEqual(res["spot_snapshots"], 0)
 
 
 if __name__ == "__main__":
