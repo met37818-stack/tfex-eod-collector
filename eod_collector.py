@@ -15,16 +15,18 @@ or local SQLite database fallback.
 import os
 import sys
 import re
-import json
+import csv
+import html
 import math
 import time
+import contextlib
 import argparse
 import datetime
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 import sqlite3
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any
 
 import requests
 from bs4 import BeautifulSoup
@@ -40,7 +42,6 @@ BKK_TZ = pytz.timezone("Asia/Bangkok")
 # tfex_common.calendar. This file previously carried a private copy that drifted out
 # of sync with the greeks engine's copy.
 from tfex_common.calendar import (  # noqa: E402
-    SET_HOLIDAYS,
     get_penultimate_business_day,
     is_trading_day,
 )
@@ -186,26 +187,30 @@ def resolve_target_trade_date(
 
 def clean_int(val) -> int:
     """Safe integer parser handling commas, signs, and blanks."""
-    if val is None:
+    if val is None or isinstance(val, bool):
         return 0
     s = str(val).replace(",", "").replace("+", "").strip()
     if s in ("", "-", "None", "null"):
         return 0
     try:
-        return int(float(s))
-    except (ValueError, TypeError):
+        num = float(s)
+        if not math.isfinite(num):
+            return 0
+        return int(num)
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 def clean_float(val) -> float | None:
     """Safe float parser handling commas and blanks."""
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     s = str(val).replace(",", "").strip()
     if s in ("", "-", "None", "null"):
         return None
     try:
-        return float(s)
-    except (ValueError, TypeError):
+        num = float(s)
+        return num if math.isfinite(num) else None
+    except (ValueError, TypeError, OverflowError):
         return None
 
 # ==============================================================================
@@ -247,9 +252,9 @@ def _worker_session(cookies=None) -> requests.Session:
     if session is None:
         session = requests.Session()
         session.headers.update(BASE_HEADERS)
-        if cookies is not None:
-            session.cookies.update(cookies)
         _thread_local.session = session
+    if cookies is not None:
+        session.cookies.update(cookies)
     return session
 
 
@@ -260,10 +265,12 @@ def _retry_delay(resp: requests.Response, base_delay: float, attempt: int) -> fl
     header = resp.headers.get("Retry-After") if resp is not None else None
     if header:
         try:
-            return min(float(header), 30.0)
+            parsed = float(header)
+            if math.isfinite(parsed):
+                return max(0.0, min(parsed, 30.0))
         except (TypeError, ValueError):
             pass
-    return min(base_delay * (2 ** attempt), 30.0)
+    return max(0.0, min(base_delay * (2 ** attempt), 30.0))
 
 
 def get_with_retry(
@@ -286,18 +293,52 @@ def get_with_retry(
         try:
             resp = session.get(url, headers=headers, timeout=timeout)
             if resp.status_code in RETRY_STATUS or resp.status_code >= 500:
-                delay = _retry_delay(resp, base_delay, attempt)
-                print(f"[retry] {attempt + 1}/{attempts} HTTP {resp.status_code} -> sleep {delay:.1f}s")
-                time.sleep(delay)
                 last_error = RuntimeError(f"HTTP {resp.status_code}")
+                if attempt + 1 < attempts:
+                    delay = _retry_delay(resp, base_delay, attempt)
+                    print(f"[retry] {attempt + 1}/{attempts} HTTP {resp.status_code} -> sleep {delay:.1f}s")
+                    time.sleep(delay)
                 continue
             return resp
         except requests.RequestException as exc:
-            delay = min(base_delay * (2 ** attempt), 30)
-            print(f"[retry] {attempt + 1}/{attempts} {type(exc).__name__} -> sleep {delay:.1f}s")
-            time.sleep(delay)
             last_error = exc
+            if attempt + 1 < attempts:
+                delay = max(0.0, min(base_delay * (2 ** attempt), 30.0))
+                print(f"[retry] {attempt + 1}/{attempts} {type(exc).__name__} -> sleep {delay:.1f}s")
+                time.sleep(delay)
     raise RuntimeError(f"GET failed after {attempts} attempts: {url}") from last_error
+
+
+def _validate_iso_date(raw: Any) -> Optional[str]:
+    if not raw:
+        return None
+    cand = str(raw).strip()[:10]
+    try:
+        return datetime.date.fromisoformat(cand).isoformat()
+    except ValueError:
+        return None
+
+
+_EN_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
+
+def _parse_en_dmy(text: str) -> Optional[str]:
+    """Locale-independent parser for 'DD Mon YYYY' dates (e.g. '18 Dec 2026')."""
+    parts = str(text or "").strip().split()
+    if len(parts) != 3:
+        return None
+    try:
+        day = int(parts[0])
+        month = _EN_MONTHS.get(parts[1][:3].lower())
+        year = int(parts[2])
+        if month is None:
+            return None
+        return datetime.date(year, month, day).isoformat()
+    except (ValueError, TypeError):
+        return None
 
 
 def fetch_investor_types(session: requests.Session) -> list[dict]:
@@ -317,8 +358,9 @@ def fetch_investor_types(session: requests.Session) -> list[dict]:
     for text in soup.stripped_strings:
         m = re.search(r"As\s+of\s+(\d{1,2}\s+[A-Za-z]{3}\s+\d{4})", text)
         if m:
-            trade_date = datetime.datetime.strptime(m.group(1), "%d %b %Y").strftime("%Y-%m-%d")
-            break
+            trade_date = _parse_en_dmy(m.group(1))
+            if trade_date:
+                break
 
     if not trade_date:
         raise ValueError("Could not parse 'As of' date from trading-by-investor-types page")
@@ -336,7 +378,7 @@ def fetch_investor_types(session: requests.Session) -> list[dict]:
 
     for tr in table.find_all("tr"):
         cols = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
-        if not cols:
+        if len(cols) < 10:
             continue
         cat_name = cols[0]
         if cat_name in target_categories:
@@ -411,10 +453,11 @@ def fetch_market_stats(session: requests.Session) -> list[dict]:
 
         data = payload.get("data") or []
         for item in data:
-            raw_date = item.get("date")
-            if not raw_date:
+            if not isinstance(item, dict):
                 continue
-            trade_date = raw_date[:10]
+            trade_date = _validate_iso_date(item.get("date"))
+            if not trade_date:
+                continue
             results.append({
                 "trade_date": trade_date,
                 "market_id": market_id,
@@ -474,10 +517,11 @@ def fetch_futures_series(session: requests.Session, active_series: list[str]) ->
         data = payload.get("data") or []
         # Take the most recent 5 records
         for item in data[:5]:
-            raw_date = item.get("date")
-            if not raw_date:
+            if not isinstance(item, dict):
                 continue
-            trade_date = raw_date[:10]
+            trade_date = _validate_iso_date(item.get("date"))
+            if not trade_date:
+                continue
             results.append({
                 "trade_date": trade_date,
                 "series": series,
@@ -549,14 +593,21 @@ def fetch_options_series(
         r = get_with_retry(_worker_session(warm_cookies), opt_url, headers=headers, timeout=12)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
-        data = r.json().get("data", [])
+        payload = r.json()
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Unexpected JSON type {type(payload).__name__}")
+        data = payload.get("data") or []
+        if not isinstance(data, list):
+            return []
         opt_records = []
         for item in data[:5]:
-            raw_date = item.get("date")
-            if not raw_date:
+            if not isinstance(item, dict):
+                continue
+            trade_date = _validate_iso_date(item.get("date"))
+            if not trade_date:
                 continue
             opt_records.append({
-                "trade_date": raw_date[:10],
+                "trade_date": trade_date,
                 "symbol": sym,
                 "series": ser,
                 "option_type": opt_type,
@@ -607,52 +658,59 @@ def fetch_thor_rates() -> list[dict]:
     print(f"[Section 5] Fetching THOR rates from {url}...")
     headers = {"User-Agent": BASE_HEADERS["User-Agent"]}
     session = requests.Session()
-    r = get_with_retry(session, url, headers=headers, timeout=15)
-    r.raise_for_status()
+    try:
+        r = get_with_retry(session, url, headers=headers, timeout=15)
+        r.raise_for_status()
 
-    soup = BeautifulSoup(r.text, "html.parser")
-    form = soup.find("form")
+        soup = BeautifulSoup(r.text, "html.parser")
+        form = soup.find("form")
 
-    post_soup = soup
-    if form and form.get("action"):
-        post_url = urllib.parse.urljoin(r.url, form.get("action"))
-        now = datetime.datetime.now(BKK_TZ)
-        prev = now - datetime.timedelta(days=45)
+        post_soup = soup
+        if form and form.get("action"):
+            post_url = urllib.parse.urljoin(r.url, form.get("action"))
+            parsed_post = urllib.parse.urlparse(post_url)
+            if parsed_post.scheme != "https" or (parsed_post.hostname or "").lower() != "app.bot.or.th":
+                print(f"[Section 5] Warning: Refusing unexpected form action host ({parsed_post.scheme}://{parsed_post.hostname}); falling back to GET table.")
+            else:
+                now = datetime.datetime.now(BKK_TZ)
+                prev = now - datetime.timedelta(days=45)
 
-        vs = soup.find("input", {"id": "__VIEWSTATE"})
-        vsg = soup.find("input", {"id": "__VIEWSTATEGENERATOR"})
-        ev = soup.find("input", {"id": "__EVENTVALIDATION"})
+                vs = soup.find("input", {"id": "__VIEWSTATE"})
+                vsg = soup.find("input", {"id": "__VIEWSTATEGENERATOR"})
+                ev = soup.find("input", {"id": "__EVENTVALIDATION"})
 
-        if vs and vsg and ev:
-            payload = {
-                "__VIEWSTATE": vs["value"],
-                "__VIEWSTATEGENERATOR": vsg["value"],
-                "__EVENTVALIDATION": ev["value"],
-                "drpPeriod": "DAY",
-                "drpFromMonth": f"xxxx{prev.month:02d}xx",
-                "drpFromYear": f"{prev.year}xxxx",
-                "drpToMonth": f"xxxx{now.month:02d}xx",
-                "drpToYear": f"{now.year}xxxx",
-                "btnSubmit": "Submit",
-            }
-            r2 = None
-            for attempt in range(3):
-                try:
-                    r2 = session.post(post_url, data=payload, headers=headers, timeout=15)
-                except requests.RequestException as e:
-                    if attempt == 2:
-                        print(f"[Section 5] Warning: Form POST failed after 3 attempts, falling back to GET table: {e}")
-                    else:
-                        time.sleep(_retry_delay(None, 1.5, attempt))
-                    continue
-                if r2.status_code == 200:
-                    post_soup = BeautifulSoup(r2.text, "html.parser")
-                    break
-                if r2.status_code in RETRY_STATUS and attempt < 2:
-                    time.sleep(_retry_delay(r2, 1.5, attempt))
-                    continue
-                print(f"[Section 5] Warning: Form POST returned HTTP {r2.status_code}, falling back to GET table.")
-                break
+                if vs and vsg and ev:
+                    payload = {
+                        "__VIEWSTATE": vs.get("value", ""),
+                        "__VIEWSTATEGENERATOR": vsg.get("value", ""),
+                        "__EVENTVALIDATION": ev.get("value", ""),
+                        "drpPeriod": "DAY",
+                        "drpFromMonth": f"xxxx{prev.month:02d}xx",
+                        "drpFromYear": f"{prev.year}xxxx",
+                        "drpToMonth": f"xxxx{now.month:02d}xx",
+                        "drpToYear": f"{now.year}xxxx",
+                        "btnSubmit": "Submit",
+                    }
+                    r2 = None
+                    for attempt in range(3):
+                        try:
+                            r2 = session.post(post_url, data=payload, headers=headers, timeout=15)
+                        except requests.RequestException as e:
+                            if attempt == 2:
+                                print(f"[Section 5] Warning: Form POST failed after 3 attempts, falling back to GET table: {e}")
+                            else:
+                                time.sleep(_retry_delay(None, 1.5, attempt))
+                            continue
+                        if r2.status_code == 200:
+                            post_soup = BeautifulSoup(r2.text, "html.parser")
+                            break
+                        if (r2.status_code in RETRY_STATUS or r2.status_code >= 500) and attempt < 2:
+                            time.sleep(_retry_delay(r2, 1.5, attempt))
+                            continue
+                        print(f"[Section 5] Warning: Form POST returned HTTP {r2.status_code}, falling back to GET table.")
+                        break
+    finally:
+        session.close()
 
     table = post_soup.find("table")
     if not table:
@@ -672,11 +730,9 @@ def fetch_thor_rates() -> list[dict]:
     # Dates start from column index 2
     for idx in range(2, len(header_cells)):
         date_str = header_cells[idx]
-        try:
-            dt = datetime.datetime.strptime(date_str, "%d %b %Y")
-            trade_date = dt.strftime("%Y-%m-%d")
-        except Exception as e:
-            print(f"[Section 5] Warning: Unparseable THOR date header {date_str!r}: {e}")
+        trade_date = _parse_en_dmy(date_str)
+        if not trade_date:
+            print(f"[Section 5] Warning: Unparseable THOR date header {date_str!r}")
             continue
 
         thor_records.append({
@@ -712,15 +768,17 @@ def _parse_any_iso_date(val: Any) -> Optional[str]:
         return None
     s = str(val).strip()
     if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return _validate_iso_date(s[:10])
+    head = s.split("T", 1)[0].strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        token = head.split(" ", 1)[0]
         try:
-            return datetime.date.fromisoformat(s[:10]).isoformat()
-        except ValueError:
-            return None
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%Y/%m/%d"):
-        try:
-            return datetime.datetime.strptime(s[:11].strip(), fmt).strftime("%Y-%m-%d")
+            return datetime.datetime.strptime(token, fmt).strftime("%Y-%m-%d")
         except ValueError:
             pass
+    en_dmy = _parse_en_dmy(" ".join(head.split()[:3]))
+    if en_dmy:
+        return en_dmy
     return None
 
 
@@ -730,6 +788,7 @@ def fetch_bot_fx_daily(
 ) -> Optional[dict]:
     """Single-shot non-blocking fetcher for BOT USD/THB daily rate on target_date."""
     target_iso = target_date.isoformat()
+    owns_session = session is None
     sess = session or requests.Session()
     headers = {"User-Agent": BASE_HEADERS["User-Agent"]}
     try:
@@ -741,44 +800,40 @@ def fetch_bot_fx_daily(
     except Exception as e:
         print(f"[FX] Warning: BOT FX fetch failed (non-blocking, skipped): {e}")
         return None
+    finally:
+        if owns_session:
+            sess.close()
 
     now_iso = datetime.datetime.now(BKK_TZ).strftime("%Y-%m-%d %H:%M:%S")
-    for raw in lines:
-        parts = [p.strip().strip('"') for p in raw.split(",")]
-        if len(parts) < 4:
+    for parts in csv.reader(lines):
+        cleaned = [p.strip() for p in parts]
+        if len(cleaned) < 5:
             continue
-        if parts[0].upper() in ("USD", "US DOLLAR") or any(p.upper() == "USD" for p in parts[:3]):
-            row_date = _parse_any_iso_date(parts[0]) or _parse_any_iso_date(parts[1])
-            if row_date != target_iso:
-                continue
-            nums = [clean_float(p) for p in parts[2:]]
-            nums = [n for n in nums if n is not None]
-            if len(nums) >= 3:
-                return {
-                    "trade_date": target_iso,
-                    "currency": "USD",
-                    "bill_buy": nums[0],
-                    "transfer_buy": nums[1],
-                    "sell": nums[2],
-                    "source": "BOT_DAILY_CSV",
-                    "updated_at": now_iso,
-                }
+        col0_date = _parse_any_iso_date(cleaned[0])
+        col1_date = _parse_any_iso_date(cleaned[1])
+        is_usd_col0 = cleaned[0].upper() in ("USD", "US DOLLAR")
+        is_usd_col1 = cleaned[1].upper() in ("USD", "US DOLLAR")
+        is_usd_col2 = cleaned[2].upper() in ("USD", "US DOLLAR")
+
+        if is_usd_col0 and col1_date == target_iso:
+            bill_buy, transfer_buy, sell = clean_float(cleaned[2]), clean_float(cleaned[3]), clean_float(cleaned[4])
+        elif col0_date == target_iso and is_usd_col1:
+            bill_buy, transfer_buy, sell = clean_float(cleaned[2]), clean_float(cleaned[3]), clean_float(cleaned[4])
+        elif col0_date == target_iso and is_usd_col2 and len(cleaned) >= 6:
+            bill_buy, transfer_buy, sell = clean_float(cleaned[3]), clean_float(cleaned[4]), clean_float(cleaned[5])
         else:
-            row_date = _parse_any_iso_date(parts[0])
-            if row_date == target_iso and len(parts) >= 5 and parts[1].upper() == "USD":
-                bill_buy = clean_float(parts[2])
-                transfer_buy = clean_float(parts[3])
-                sell = clean_float(parts[4])
-                if bill_buy is not None or transfer_buy is not None or sell is not None:
-                    return {
-                        "trade_date": target_iso,
-                        "currency": "USD",
-                        "bill_buy": bill_buy,
-                        "transfer_buy": transfer_buy,
-                        "sell": sell,
-                        "source": "BOT_DAILY_CSV",
-                        "updated_at": now_iso,
-                    }
+            continue
+
+        if bill_buy is not None or transfer_buy is not None or sell is not None:
+            return {
+                "trade_date": target_iso,
+                "currency": "USD",
+                "bill_buy": bill_buy,
+                "transfer_buy": transfer_buy,
+                "sell": sell,
+                "source": "BOT_DAILY_CSV",
+                "updated_at": now_iso,
+            }
 
     print(f"[FX] Info: No BOT USD/THB row found for {target_iso} yet (non-blocking, skipped).")
     return None
@@ -790,6 +845,7 @@ def fetch_set_investor_types_daily(
 ) -> list[dict]:
     """Single-shot non-blocking fetcher for SET market investor types on target_date."""
     target_iso = target_date.isoformat()
+    owns_session = session is None
     sess = session or requests.Session()
     headers = {
         "User-Agent": BASE_HEADERS["User-Agent"],
@@ -805,6 +861,9 @@ def fetch_set_investor_types_daily(
     except Exception as e:
         print(f"[SET-INV] Warning: SET investor types fetch failed (non-blocking, skipped): {e}")
         return []
+    finally:
+        if owns_session:
+            sess.close()
 
     raw_date = None
     items = []
@@ -1137,7 +1196,7 @@ def execute_turso_pipeline(pipeline_url: str, auth_token: str, statements: list[
     from the shared package.
     """
     total = len(statements)
-    print(f"[Turso Pipeline] Sending {total} statements to {pipeline_url} in batches of {batch_size}...")
+    print(f"[Turso Pipeline] Sending {total} statements to Turso in batches of {batch_size}...")
 
     for i in range(0, total, batch_size):
         chunk = statements[i:i + batch_size]
@@ -1493,7 +1552,7 @@ def run_tiered_retention_guard(
     print(f"[RETENTION] Base Evaluation Date: {base_date}")
     print(f"[RETENTION] Tier 1 (options_snapshots): 14 days (Cutoff: < {cutoff_options_str})")
     print(f"[RETENTION] Tier 2 (futures/spot):      90 days (Cutoff: < {cutoff_futures_spot_str})")
-    print(f"[RETENTION] Tier 3 (eod_* & daily_rv):   PERMANENT (Strictly untouched)")
+    print("[RETENTION] Tier 3 (eod_* & daily_rv):   PERMANENT (Strictly untouched)")
 
     retention_batch_size = 10000
     retention_max_batches = 500
@@ -1517,13 +1576,20 @@ def run_tiered_retention_guard(
                         {"type": "execute", "stmt": {"sql": del_sql, "args": del_args}},
                         {"type": "close"},
                     ]
-                    results = execute_pipeline(
-                        pipeline_url,
-                        auth_token,
-                        requests_list=del_reqs,
-                        timeout=30,
-                        retry_on_read_timeout=False,
-                    )
+                    try:
+                        results = execute_pipeline(
+                            pipeline_url,
+                            auth_token,
+                            requests_list=del_reqs,
+                            timeout=30,
+                            retry_on_read_timeout=False,
+                        )
+                    except RuntimeError as exc:
+                        if "no such table" in str(exc).lower():
+                            print(f"[RETENTION] Info: {key} table not found; skipped.")
+                            table_deleted = 0
+                            break
+                        raise
                     if not results:
                         raise RuntimeError(f"[RETENTION] Missing result for {key} DELETE")
                     affected = _pipeline_affected_rows(results[0])
@@ -1558,42 +1624,41 @@ def run_tiered_retention_guard(
         target_db = db_file or "eod_tfex.db"
         if os.path.exists(target_db):
             try:
-                conn = sqlite3.connect(target_db)
-                cur = conn.cursor()
-                cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
-                existing_tables = set(row[0] for row in cur.fetchall())
+                with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                    cur = conn.cursor()
+                    cur.execute("SELECT name FROM sqlite_master WHERE type='table';")
+                    existing_tables = set(row[0] for row in cur.fetchall())
 
-                for key, table, cutoff in (
-                    ("options_snapshots", "options_snapshots", cutoff_options_str),
-                    ("futures_snapshots", "futures_snapshots", cutoff_futures_spot_str),
-                    ("spot_snapshots", "spot_snapshots", cutoff_futures_spot_str),
-                ):
-                    if table not in existing_tables:
-                        deleted_counts[key] = 0
-                        continue
-                    table_deleted = 0
-                    del_sql = (
-                        f"DELETE FROM {table} WHERE rowid IN ("
-                        f"SELECT rowid FROM {table} WHERE captured_at_bkk < ? LIMIT ?);"
-                    )
-                    for _ in range(retention_max_batches):
-                        cur.execute(del_sql, (cutoff, retention_batch_size))
-                        affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
-                        table_deleted += affected
-                        if affected < retention_batch_size:
-                            break
-                    deleted_counts[key] = table_deleted
+                    for key, table, cutoff in (
+                        ("options_snapshots", "options_snapshots", cutoff_options_str),
+                        ("futures_snapshots", "futures_snapshots", cutoff_futures_spot_str),
+                        ("spot_snapshots", "spot_snapshots", cutoff_futures_spot_str),
+                    ):
+                        if table not in existing_tables:
+                            deleted_counts[key] = 0
+                            continue
+                        table_deleted = 0
+                        del_sql = (
+                            f"DELETE FROM {table} WHERE rowid IN ("
+                            f"SELECT rowid FROM {table} WHERE captured_at_bkk < ? LIMIT ?);"
+                        )
+                        for _ in range(retention_max_batches):
+                            cur.execute(del_sql, (cutoff, retention_batch_size))
+                            affected = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
+                            table_deleted += affected
+                            if affected < retention_batch_size:
+                                break
+                        deleted_counts[key] = table_deleted
 
-                conn.commit()
-                try:
-                    cur.execute("VACUUM;")
-                except Exception as e:
-                    print(f"[RETENTION] Warning: SQLite VACUUM failed: {type(e).__name__}: {e}")
-                cur.execute("PRAGMA page_count;")
-                pc = cur.fetchone()[0]
-                cur.execute("PRAGMA page_size;")
-                ps = cur.fetchone()[0]
-                conn.close()
+                    conn.commit()
+                    try:
+                        cur.execute("VACUUM;")
+                    except Exception as e:
+                        print(f"[RETENTION] Warning: SQLite VACUUM failed: {type(e).__name__}: {e}")
+                    cur.execute("PRAGMA page_count;")
+                    pc = cur.fetchone()[0]
+                    cur.execute("PRAGMA page_size;")
+                    ps = cur.fetchone()[0]
                 size_mb = (pc * ps) / (1024 * 1024)
                 deleted_counts["size_mb"] = size_mb
                 print(f"[RETENTION] Post-cleanup DB Size: {size_mb:.2f} MB")
@@ -1602,11 +1667,11 @@ def run_tiered_retention_guard(
         else:
             print(f"[RETENTION] Local database {target_db} not found; nothing to purge.")
 
-    print(f"[RETENTION] Summary of purged records:")
+    print("[RETENTION] Summary of purged records:")
     print(f"  • options_snapshots (14d limit): {_format_deleted(deleted_counts['options_snapshots'])}")
     print(f"  • futures_snapshots (90d limit): {_format_deleted(deleted_counts['futures_snapshots'])}")
     print(f"  • spot_snapshots    (90d limit): {_format_deleted(deleted_counts['spot_snapshots'])}")
-    print(f"  • eod_* & daily_realized_vol:    0 rows deleted (Strict Permanent Protection)")
+    print("  • eod_* & daily_realized_vol:    0 rows deleted (Strict Permanent Protection)")
     return deleted_counts
 
 
@@ -1626,14 +1691,17 @@ run_fifo_retention_guard = run_tiered_retention_guard
 
 def format_stale_alert(target_date: str, collected_dates: list) -> str:
     """Telegram body for a refused stale run in plain, readable Thai (HTML-safe)."""
+    safe_target = html.escape(str(target_date), quote=True)
+    safe_target_short = html.escape(_short_thai_date(target_date), quote=True)
+    safe_latest = html.escape(str(collected_dates[-1]), quote=True) if collected_dates else ""
     latest_line = (
-        f"• <b>ข้อมูลล่าสุดในระบบ:</b> <code>{collected_dates[-1]}</code>"
+        f"• <b>ข้อมูลล่าสุดในระบบ:</b> <code>{safe_latest}</code>"
         if collected_dates
         else "• <b>ข้อมูลล่าสุดจาก TFEX:</b> <i>ยังไม่พบข้อมูล Futures/Options</i>"
     )
     lines = [
-        f"⏸️ <b>[EOD] รอประกาศจาก TFEX · {_short_thai_date(target_date)}</b>",
-        f"สถานะ: <b>🟡 ยังไม่พบข้อมูลวันที่ {target_date}</b>",
+        f"⏸️ <b>[EOD] รอประกาศจาก TFEX · {safe_target_short}</b>",
+        f"สถานะ: <b>🟡 ยังไม่พบข้อมูลวันที่ {safe_target}</b>",
         "",
         latest_line,
         "• <b>การบันทึก:</b> ไม่ได้เขียนข้อมูลทับ — ตัวเลขเดิมยังอยู่ครบ",
@@ -1692,11 +1760,12 @@ def format_eod_success_message(
       * flag option fetch errors/no-data, unknown retention counts, and high DB quota usage clearly.
     """
     pct = (size_mb / MAX_FREE_QUOTA_MB) * 100
-    clock_txt = _clock_bkk(now_bkk_str).replace(" ICT", " น.")
+    clock_txt = html.escape(_clock_bkk(now_bkk_str).replace(" ICT", " น."), quote=True)
+    safe_latest_short = html.escape(_short_thai_date(latest_date), quote=True)
     thor_disp_date = thor_date or latest_date
 
     lines = [
-        f"📦 <b>[EOD] สรุปข้อมูลสิ้นวัน · {_short_thai_date(latest_date)} ({clock_txt})</b>"
+        f"📦 <b>[EOD] สรุปข้อมูลสิ้นวัน · {safe_latest_short} ({clock_txt})</b>"
     ]
 
     opt_fail_bits = []
@@ -1904,7 +1973,17 @@ def send_eod_telegram_alert(
             {"type": "close"}
         ]
         try:
-            res2 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs2, timeout=20)
+            try:
+                res2 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs2, timeout=20)
+                has_greeks_res = True
+            except Exception as grk_exc:
+                err_l = str(grk_exc).lower()
+                if "no such table" in err_l and "eod_options_greeks" in err_l:
+                    reqs2_no_greeks = reqs2[:5] + [{"type": "close"}]
+                    res2 = execute_pipeline(pipeline_url, auth_token, requests_list=reqs2_no_greeks, timeout=20)
+                    has_greeks_res = False
+                else:
+                    raise
             _, log_rows = parse_result(res2[0])
             if log_rows:
                 already_notified = True
@@ -1913,14 +1992,15 @@ def send_eod_telegram_alert(
             _, opt_rows = parse_result(res2[2])
             _, inv_rows = parse_result(res2[3])
             _, mkt_rows = parse_result(res2[4])
-            _, grk_rows = parse_result(res2[5])
             fut_cnt = int(fut_rows[0][0])
             opt_cnt = int(opt_rows[0][0])
             inv_cnt = int(inv_rows[0][0])
             mkt_cnt = int(mkt_rows[0][0])
-            if grk_rows:
-                greeks_total = int(grk_rows[0][0]) if grk_rows[0][0] is not None else 0
-                greeks_iv_cnt = int(grk_rows[0][1]) if len(grk_rows[0]) > 1 and grk_rows[0][1] is not None else 0
+            if has_greeks_res:
+                _, grk_rows = parse_result(res2[5])
+                if grk_rows:
+                    greeks_total = int(grk_rows[0][0]) if grk_rows[0][0] is not None else 0
+                    greeks_iv_cnt = int(grk_rows[0][1]) if len(grk_rows[0]) > 1 and grk_rows[0][1] is not None else 0
         except Exception as e:
             print(f"[TELEGRAM] Error querying row counts: {e}")
             return False
@@ -1930,55 +2010,53 @@ def send_eod_telegram_alert(
             print(f"[TELEGRAM] Local database {target_db} not found.")
             return False
         try:
-            conn = sqlite3.connect(target_db)
-            cur = conn.cursor()
-            cur.execute("SELECT MAX(trade_date) FROM eod_futures_series;")
-            row = cur.fetchone()
-            latest_date = row[0] if row else None
-            if not latest_date:
-                conn.close()
-                return False
+            with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT MAX(trade_date) FROM eod_futures_series;")
+                row = cur.fetchone()
+                latest_date = row[0] if row else None
+                if not latest_date:
+                    return False
 
-            cur.execute("SELECT notified_at_bkk FROM eod_telegram_log WHERE trade_date = ?;", (latest_date,))
-            log_row = cur.fetchone()
-            if log_row:
-                already_notified = True
-                prev_notified_at = log_row[0]
+                cur.execute("SELECT notified_at_bkk FROM eod_telegram_log WHERE trade_date = ?;", (latest_date,))
+                log_row = cur.fetchone()
+                if log_row:
+                    already_notified = True
+                    prev_notified_at = log_row[0]
 
-            cur.execute("SELECT COUNT(*) FROM eod_futures_series WHERE trade_date = ?;", (latest_date,))
-            fut_cnt = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM eod_options_series WHERE trade_date = ?;", (latest_date,))
-            opt_cnt = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM eod_investor_types WHERE trade_date = ?;", (latest_date,))
-            inv_cnt = cur.fetchone()[0]
-            cur.execute("SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", (latest_date,))
-            mkt_cnt = cur.fetchone()[0]
-            try:
-                cur.execute("SELECT COUNT(*), COUNT(iv) FROM eod_options_greeks WHERE trade_date = ?;", (latest_date,))
-                g_row = cur.fetchone()
-                if g_row:
-                    greeks_total = int(g_row[0]) if g_row[0] is not None else 0
-                    greeks_iv_cnt = int(g_row[1]) if g_row[1] is not None else 0
-            except sqlite3.OperationalError:
-                greeks_total = 0
-                greeks_iv_cnt = 0
+                cur.execute("SELECT COUNT(*) FROM eod_futures_series WHERE trade_date = ?;", (latest_date,))
+                fut_cnt = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM eod_options_series WHERE trade_date = ?;", (latest_date,))
+                opt_cnt = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM eod_investor_types WHERE trade_date = ?;", (latest_date,))
+                inv_cnt = cur.fetchone()[0]
+                cur.execute("SELECT COUNT(*) FROM eod_market_stats WHERE trade_date = ?;", (latest_date,))
+                mkt_cnt = cur.fetchone()[0]
+                try:
+                    cur.execute("SELECT COUNT(*), COUNT(iv) FROM eod_options_greeks WHERE trade_date = ?;", (latest_date,))
+                    g_row = cur.fetchone()
+                    if g_row:
+                        greeks_total = int(g_row[0]) if g_row[0] is not None else 0
+                        greeks_iv_cnt = int(g_row[1]) if g_row[1] is not None else 0
+                except sqlite3.OperationalError:
+                    greeks_total = 0
+                    greeks_iv_cnt = 0
 
-            cur.execute("SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates ORDER BY trade_date DESC LIMIT 1;")
-            t_row = cur.fetchone()
-            if t_row:
-                thor_date = t_row[0]
-                thor_rate = clean_float(t_row[1]) if len(t_row) > 1 else None
-                thor_1m = clean_float(t_row[2]) if len(t_row) > 2 else None
-                thor_3m = clean_float(t_row[3]) if len(t_row) > 3 else None
-                thor_6m = clean_float(t_row[4]) if len(t_row) > 4 else None
+                cur.execute("SELECT trade_date, thor_rate, thor_1m_avg, thor_3m_avg, thor_6m_avg FROM eod_thor_rates ORDER BY trade_date DESC LIMIT 1;")
+                t_row = cur.fetchone()
+                if t_row:
+                    thor_date = t_row[0]
+                    thor_rate = clean_float(t_row[1]) if len(t_row) > 1 else None
+                    thor_1m = clean_float(t_row[2]) if len(t_row) > 2 else None
+                    thor_3m = clean_float(t_row[3]) if len(t_row) > 3 else None
+                    thor_6m = clean_float(t_row[4]) if len(t_row) > 4 else None
 
-            if resolved_size_mb is None:
-                cur.execute("PRAGMA page_count;")
-                pc = cur.fetchone()[0]
-                cur.execute("PRAGMA page_size;")
-                ps = cur.fetchone()[0]
-                db_size_mb = (pc * ps) / (1024 * 1024)
-            conn.close()
+                if resolved_size_mb is None:
+                    cur.execute("PRAGMA page_count;")
+                    pc = cur.fetchone()[0]
+                    cur.execute("PRAGMA page_size;")
+                    ps = cur.fetchone()[0]
+                    db_size_mb = (pc * ps) / (1024 * 1024)
         except Exception as e:
             print(f"[TELEGRAM] Error querying local SQLite: {e}")
             return False
@@ -2016,7 +2094,7 @@ def send_eod_telegram_alert(
         # instead of raising, so the run can still record its notification state.
         print("[TELEGRAM] Warning: alert was not delivered; see the line above.")
         return False
-    print(f"[TELEGRAM] Notification dispatched successfully to chat_id {chat_id} for trade date {latest_date}.")
+    print(f"[TELEGRAM] Notification dispatched successfully for trade date {latest_date}.")
 
     # 6. Record Notification in eod_telegram_log
     snippet = f"EOD {latest_date} completed (F:{fut_cnt}, O:{opt_cnt}, I:{inv_cnt})"
@@ -2055,11 +2133,10 @@ def send_eod_telegram_alert(
             print(f"[TELEGRAM] Warning: Failed to record notification log in Turso: {e}")
     else:
         try:
-            conn = sqlite3.connect(target_db)
-            cur = conn.cursor()
-            cur.execute(sql_log, (latest_date, now_bkk_str, snippet))
-            conn.commit()
-            conn.close()
+            with contextlib.closing(sqlite3.connect(target_db)) as conn:
+                cur = conn.cursor()
+                cur.execute(sql_log, (latest_date, now_bkk_str, snippet))
+                conn.commit()
             print(f"[TELEGRAM] Recorded trade_date {latest_date} in eod_telegram_log.")
         except Exception as e:
             print(f"[TELEGRAM] Warning: Failed to record notification log in local SQLite: {e}")
@@ -2097,12 +2174,15 @@ def main():
 
     # Load environment variables
     load_dotenv()
-    turso_url = os.environ.get("TURSO_DATABASE_URL")
-    turso_token = os.environ.get("TURSO_AUTH_TOKEN")
+    turso_url = (os.environ.get("TURSO_DATABASE_URL") or "").strip() or None
+    turso_token = (os.environ.get("TURSO_AUTH_TOKEN") or "").strip() or None
+    if bool(turso_url) != bool(turso_token):
+        print("[ERROR] Both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN must be set together (refusing local fallback).")
+        sys.exit(1)
 
     now_bkk = datetime.datetime.now(BKK_TZ)
     print("=" * 70)
-    print(f"TFEX & BOT STATLESS EOD DATA COLLECTOR")
+    print("TFEX & BOT STATELESS EOD DATA COLLECTOR")
     print(f"Execution Time : {now_bkk.strftime('%Y-%m-%d %H:%M:%S %Z')}")
     print("=" * 70)
 
@@ -2125,17 +2205,34 @@ def main():
     # 3. Data Collection Pipeline
     start_time = time.time()
     tfex_session = init_tfex_session()
-
-    inv_types = fetch_investor_types(tfex_session)
-    mkt_stats = fetch_market_stats(tfex_session)
-    fut_series = fetch_futures_series(tfex_session, active_series)
-    opt_series, fetch_error_count, no_data_count, discovered_options = fetch_options_series(
-        tfex_session, active_series
-    )
-    thor_rates = fetch_thor_rates()
+    try:
+        inv_types = fetch_investor_types(tfex_session)
+        mkt_stats = fetch_market_stats(tfex_session)
+        fut_series = fetch_futures_series(tfex_session, active_series)
+        opt_series, fetch_error_count, no_data_count, discovered_options = fetch_options_series(
+            tfex_session, active_series
+        )
+        thor_rates = fetch_thor_rates()
+    finally:
+        tfex_session.close()
 
     elapsed_collect = time.time() - start_time
     print(f"[COLLECT] Data extraction completed in {elapsed_collect:.2f} seconds.")
+
+    # 3.6 Options Collection Guard (checked before Date Invariant so total options outage exits 4)
+    # A passing date invariant is not proof that Section 4 worked: futures rows can
+    # arrive while all 78 option contracts fail, and every downstream table
+    # (eod_options_greeks, then arb-opp / quant-analytics) silently ends up empty.
+    options_failure = options_collection_failure(
+        opt_series, discovered_options, fetch_error_count, no_data_count
+    )
+    if not is_non_trading and options_failure:
+        print(f"[GUARD] OPTIONS EMPTY: {options_failure}")
+        if args.allow_stale:
+            print("[GUARD] --allow-stale passed: continuing without option/greeks data.")
+        else:
+            print("[GUARD] Refusing to report success with no option data. Re-run with --allow-stale to override.")
+            sys.exit(4)
 
     # 3.5 Date Invariant Guard
     # Rows carry the trade_date the exchange published, never the clock's date.
@@ -2159,21 +2256,6 @@ def main():
                 notify_stale_refusal(target_iso, collected_dates)
                 sys.exit(3)
 
-    # 3.6 Options Collection Guard
-    # A passing date invariant is not proof that Section 4 worked: futures rows can
-    # arrive while all 78 option contracts fail, and every downstream table
-    # (eod_options_greeks, then arb-opp / quant-analytics) silently ends up empty.
-    options_failure = options_collection_failure(
-        opt_series, discovered_options, fetch_error_count, no_data_count
-    )
-    if not is_non_trading and options_failure:
-        print(f"[GUARD] OPTIONS EMPTY: {options_failure}")
-        if args.allow_stale:
-            print("[GUARD] --allow-stale passed: continuing without option/greeks data.")
-        else:
-            print("[GUARD] Refusing to report success with no option data. Re-run with --allow-stale to override.")
-            sys.exit(4)
-
     # 4. Generate Idempotent Upsert Statements
     statements = build_upsert_statements(
         inv_types=inv_types,
@@ -2187,7 +2269,7 @@ def main():
     # 5. Persist to Turso Cloud SQLite or Local Fallback
     if turso_url and turso_token:
         pipeline_url = normalize_turso_url(turso_url)
-        print(f"[DATABASE] Target: Turso Cloud SQLite ({pipeline_url})")
+        print("[DATABASE] Target: Turso Cloud SQLite (URL redacted)")
         execute_turso_pipeline(pipeline_url, turso_token, statements)
     else:
         db_file = args.local_db or "eod_tfex.db"
@@ -2195,26 +2277,29 @@ def main():
         execute_sqlite_local(db_file, statements)
 
     # 5.1 EOD Black-76 Full Greeks Calculation Pipeline
-    from greeks_engine import run_eod_greeks_pipeline
-    if turso_url and turso_token:
-        greeks_ok = run_eod_greeks_pipeline(
-            pipeline_url=pipeline_url,
-            auth_token=turso_token,
-            opt_series=opt_series,
-            fut_series=fut_series,
-            thor_rates=thor_rates,
-            skip_ddl=True,
-        )
+    if args.allow_stale and not opt_series:
+        print("[GREEKS] Skipping Greeks pipeline (--allow-stale with 0 options rows).")
     else:
-        greeks_ok = run_eod_greeks_pipeline(
-            db_file=db_file,
-            opt_series=opt_series,
-            fut_series=fut_series,
-            thor_rates=thor_rates,
-            skip_ddl=True,
-        )
-    if not greeks_ok:
-        raise RuntimeError("[GREEKS] EOD Greeks pipeline returned False.")
+        from greeks_engine import run_eod_greeks_pipeline
+        if turso_url and turso_token:
+            greeks_ok = run_eod_greeks_pipeline(
+                pipeline_url=pipeline_url,
+                auth_token=turso_token,
+                opt_series=opt_series,
+                fut_series=fut_series,
+                thor_rates=thor_rates,
+                skip_ddl=True,
+            )
+        else:
+            greeks_ok = run_eod_greeks_pipeline(
+                db_file=db_file,
+                opt_series=opt_series,
+                fut_series=fut_series,
+                thor_rates=thor_rates,
+                skip_ddl=True,
+            )
+        if not greeks_ok:
+            raise RuntimeError("[GREEKS] EOD Greeks pipeline returned False.")
 
     # 5.2 Non-Blocking Auxiliary Daily Collectors (eod_fx_daily & set_investor_types_daily)
     try:
@@ -2259,8 +2344,8 @@ def main():
         )
 
     # 7. Automated Telegram EOD Completion Alert
-    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    bot_token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip() or None
+    chat_id = (os.environ.get("TELEGRAM_CHAT_ID") or "").strip() or None
     retention_size_mb = retention_stats.get("size_mb") if isinstance(retention_stats, dict) else None
     if bot_token and chat_id:
         if turso_url and turso_token:

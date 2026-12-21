@@ -13,7 +13,6 @@ import re
 import math
 import time
 import datetime
-from pathlib import Path
 
 import openpyxl
 
@@ -90,8 +89,11 @@ def parse_int(val) -> int | None:
     if s in ("", "-", "None", "null", "N/A"):
         return None
     try:
-        return int(float(s))
-    except (ValueError, TypeError):
+        num = float(s)
+        if not math.isfinite(num):
+            return None
+        return int(num)
+    except (ValueError, TypeError, OverflowError):
         return None
 
 def find_excel_file() -> str:
@@ -156,7 +158,13 @@ def execute_turso_pipeline(pipeline_url: str, auth_token: str, statements: list[
             for stmt in chunk
         ]
         requests_payload.append({"type": "close"})
-        execute_pipeline(pipeline_url, auth_token, payload={"requests": requests_payload}, timeout=40)
+        execute_pipeline(
+            pipeline_url,
+            auth_token,
+            payload={"requests": requests_payload},
+            timeout=40,
+            retry_on_read_timeout=False,
+        )
         batch_idx = (i // batch_size) + 1
         print(f"  -> Batch {batch_idx}/{total_batches} ({len(chunk)} stmts) completed.")
 
@@ -171,8 +179,8 @@ def parse_excel_to_statements(excel_path: str) -> tuple[list[dict], dict[str, in
     """
     Reads all sheets from Excel and generates INSERT OR IGNORE statements.
     """
-    print(f"[Excel] Loading workbook from {excel_path} (data_only=True)...")
-    wb = openpyxl.load_workbook(excel_path, data_only=True)
+    print(f"[Excel] Loading workbook from {excel_path} (data_only=True, read_only=True)...")
+    wb = openpyxl.load_workbook(excel_path, data_only=True, read_only=True)
     sheet_names = wb.sheetnames
     print(f"[Excel] Discovered {len(sheet_names)} total sheets.")
 
@@ -391,9 +399,14 @@ def main():
         sys.exit(1)
 
     pipeline_url = normalize_turso_url(turso_url)
-    print(f"[Turso] Database Target: {pipeline_url}")
+    print("[Turso] Database Target: Turso Cloud SQLite (URL redacted)")
 
-    # 2. Query Row Counts BEFORE Backfill
+    # 2. Ensure schema DDL exists before querying counts
+    from eod_collector import DDL_STATEMENTS
+    print("[Turso] Ensuring schema DDL exists...")
+    execute_turso_pipeline(pipeline_url, turso_token, [{"sql": ddl, "args": []} for ddl in DDL_STATEMENTS])
+
+    # 3. Query Row Counts BEFORE Backfill
     print("[Turso] Fetching initial table row counts...")
     before_counts = get_turso_table_counts(pipeline_url, turso_token)
     print("  Baseline Counts:")

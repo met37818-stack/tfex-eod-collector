@@ -275,7 +275,12 @@ def apply_fx_upsert(
         transfer_buy = excluded.transfer_buy,
         sell = excluded.sell,
         source = excluded.source,
-        updated_at = excluded.updated_at;
+        updated_at = excluded.updated_at
+    WHERE currency IS NOT excluded.currency
+       OR bill_buy IS NOT excluded.bill_buy
+       OR transfer_buy IS NOT excluded.transfer_buy
+       OR sell IS NOT excluded.sell
+       OR source IS NOT excluded.source;
     """.strip()
 
     written = 0
@@ -301,7 +306,13 @@ def apply_fx_upsert(
                 for r in chunk
             ]
             reqs.append({"type": "close"})
-            resp = execute_pipeline(pipeline_url, auth_token, payload={"requests": reqs}, timeout=30)
+            resp = execute_pipeline(
+                pipeline_url,
+                auth_token,
+                payload={"requests": reqs},
+                timeout=30,
+                retry_on_read_timeout=False,
+            )
             for res in _extract_pipeline_results(resp):
                 if not isinstance(res, dict) or res.get("type") != "ok":
                     continue
@@ -342,9 +353,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--csv", required=True, help="Path to BOT USD/THB CSV file")
     parser.add_argument("--apply", action="store_true", help="Actually write changes (default is --dry-run)")
     parser.add_argument("--dry-run", action="store_true", help="Preview diff without writing (default)")
-    parser.add_argument("--batch-size", type=int, default=50, help="Chunk size (50-100 recommended, default 50)")
+    parser.add_argument("--batch-size", type=int, default=50, help="Chunk size (1-100, default 50)")
+    parser.add_argument("--allow-duplicates", action="store_true", help="Allow --apply even when CSV contains duplicate trade_dates")
     parser.add_argument("--local-db", default=None, help="Local SQLite DB path when Turso env vars are absent")
     args = parser.parse_args(argv)
+
+    if not (1 <= args.batch_size <= 100):
+        print(f"[ERROR] --batch-size must be between 1 and 100 (got {args.batch_size}).")
+        return 2
 
     parsed = parse_fx_csv(args.csv)
     rows = parsed["rows"]
@@ -383,6 +399,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not args.apply or args.dry_run:
         print("[DRY-RUN] Halted before write. Re-run with --apply to commit.")
         return 0
+
+    if parsed["duplicate_dates"] and not args.allow_duplicates:
+        print(
+            f"[ERROR] Refusing --apply: CSV contains {len(parsed['duplicate_dates'])} duplicate trade_date(s). "
+            "Deduplicate the CSV or pass --allow-duplicates."
+        )
+        return 2
 
     written = apply_fx_upsert(
         diff["rows_to_write"],
